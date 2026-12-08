@@ -41,6 +41,8 @@ const char * llama_ftype_name(llama_ftype ftype) {
         case LLAMA_FTYPE_MOSTLY_Q1_0:      name = LLAMA_FTYPE_PREFIX "Q1_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q2_0:      name = LLAMA_FTYPE_PREFIX "Q2_0"; break;
         case LLAMA_FTYPE_MOSTLY_F8_E4M3:   name = LLAMA_FTYPE_PREFIX "F8_E4M3"; break;
+        case LLAMA_FTYPE_MOSTLY_EXL3:      name = LLAMA_FTYPE_PREFIX "EXL3 (mul1 trellis)"; break;
+        case LLAMA_FTYPE_MOSTLY_EXL3_MCG:  name = LLAMA_FTYPE_PREFIX "EXL3 (mcg trellis)"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_0:      name = LLAMA_FTYPE_PREFIX "Q4_0"; break;
         case LLAMA_FTYPE_MOSTLY_Q4_1:      name = LLAMA_FTYPE_PREFIX "Q4_1"; break;
         case LLAMA_FTYPE_MOSTLY_Q5_0:      name = LLAMA_FTYPE_PREFIX "Q5_0"; break;
@@ -867,6 +869,22 @@ llama_model_loader::llama_model_loader(
             case GGML_TYPE_Q1_0:    ftype = LLAMA_FTYPE_MOSTLY_Q1_0;    break;
             case GGML_TYPE_Q2_0:    ftype = LLAMA_FTYPE_MOSTLY_Q2_0;    break;
             case GGML_TYPE_F8_E4M3: ftype = LLAMA_FTYPE_MOSTLY_F8_E4M3; break;
+            case GGML_TYPE_EXL3_2:
+            case GGML_TYPE_EXL3_3:
+            case GGML_TYPE_EXL3_4:
+            case GGML_TYPE_EXL3_5:
+            case GGML_TYPE_EXL3_6:
+            case GGML_TYPE_EXL3_7:
+            case GGML_TYPE_EXL3_8:
+                ftype = LLAMA_FTYPE_MOSTLY_EXL3; break;
+            case GGML_TYPE_EXL3_MCG_2:
+            case GGML_TYPE_EXL3_MCG_3:
+            case GGML_TYPE_EXL3_MCG_4:
+            case GGML_TYPE_EXL3_MCG_5:
+            case GGML_TYPE_EXL3_MCG_6:
+            case GGML_TYPE_EXL3_MCG_7:
+            case GGML_TYPE_EXL3_MCG_8:
+                ftype = LLAMA_FTYPE_MOSTLY_EXL3_MCG; break;
             default:
                 {
                     LLAMA_LOG_WARN("%s: unknown type %s\n", __func__, ggml_type_name(type_max));
@@ -1285,7 +1303,8 @@ struct ggml_tensor * llama_model_loader::create_tensor(
         const bool is_matmul = info.op == GGML_OP_MUL_MAT || info.op == GGML_OP_MUL_MAT_ID;
         const bool is_matmul_weight = is_matmul && tn.suffix != nullptr && strcmp(tn.suffix, "weight") == 0 && !(flags & TENSOR_NO_SCALE);
         const bool is_matmul_scale  = is_matmul && tn.suffix != nullptr &&
-            (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0);
+            (strcmp(tn.suffix, "scale") == 0 || strcmp(tn.suffix, "input_scale") == 0 ||
+             strcmp(tn.suffix, "suh") == 0   || strcmp(tn.suffix, "svh") == 0);
 
         if ((flags & TENSOR_NO_SCALE) && ggml_needs_scale(t_meta->type)) {
             throw std::runtime_error(format("tensor '%s' takes no weight scale, so type %s is not supported; re-convert the model",

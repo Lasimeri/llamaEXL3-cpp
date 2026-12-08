@@ -1,0 +1,20 @@
+#!/bin/sh
+# omp-loop -- fail-closed wrapper for omp against local llamaEXL3-cpp llama-server on 127.0.0.1:8202.
+set -eu
+
+OMP_BIN="${OMP_BIN:-$HOME/.local/lib/omp/omp}"
+PORT="${PORT:-8202}"
+PROFILE="${OMP_PROFILE:-llama-loop}"
+
+case "${1-}" in
+    --version|-v|--help|-h)
+        exec "$OMP_BIN" "$@" ;;
+esac
+
+pid=$(ss -Hltnp "sport = :$PORT" 2>/dev/null | sed -n 's/.*pid=\([0-9]*\).*/\1/p' | head -n 1 || true)
+if [ -z "$pid" ] || [ "$(cat "/proc/$pid/comm" 2>/dev/null || true)" != "llama-server" ] || [ ! -O "/proc/$pid" ]; then
+    echo "omp-loop: 127.0.0.1:$PORT is not this user's llama-server; start scripts/serve-exl3.sh first." >&2
+    exit 1
+fi
+
+exec "$OMP_BIN" --profile="$PROFILE" --allow-home "$@"

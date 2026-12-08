@@ -22,6 +22,7 @@ set(LLAMA_CORE_SOURCES
     llama-impl.cpp
     llama-io.cpp
     llama-kv-cache.cpp
+    llama-kv-engram.cpp
     llama-kv-cache-iswa.cpp
     llama-kv-cache-dsa.cpp
     llama-kv-cache-dsa-iswa.cpp
@@ -62,6 +63,11 @@ set_target_properties(llama PROPERTIES
 # exclude non-model sources from unity build
 set_source_files_properties(${LLAMA_CORE_SOURCES} ../include/llama.h unicode.h
     PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
+
+if (CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    set_source_files_properties(llama-kv-engram.cpp
+        PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mno-f16c")
+endif()
 
 configure_file(llama-version.h.in ${CMAKE_CURRENT_BINARY_DIR}/llama-version.h @ONLY)
 

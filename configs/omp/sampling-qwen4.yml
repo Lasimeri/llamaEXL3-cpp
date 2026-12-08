@@ -1,0 +1,10 @@
+# Recommended clean Qwen4 agentic tool-calling sampling preset for omp.
+# IMPORTANT: Keep presencePenalty: 0 and repetitionPenalty: 1.
+# Setting presencePenalty > 0 or repetitionPenalty > 1 causes severe reasoning spirals
+# and corrupted edit-tool JSON/brace payloads on looped Qwen4-35B-A3B.
+temperature: 0.6
+topP: 0.95
+topK: 20
+minP: 0
+presencePenalty: 0
+repetitionPenalty: 1

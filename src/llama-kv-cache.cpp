@@ -290,6 +290,33 @@ llama_kv_cache::llama_kv_cache(
                 ggml_type_name(type_v), (float)memory_size_v / (1024.0f * 1024.0f));
     }
 
+    // Initialize BF16 multi-order residual engram subsystem for primary Q4 attention KV caches
+    {
+        const auto ecfg = llama_kv_engram_config::from_env();
+        const bool is_q4_kv = (type_k == GGML_TYPE_Q4_0 || type_k == GGML_TYPE_Q4_1 ||
+                               type_v == GGML_TYPE_Q4_0 || type_v == GGML_TYPE_Q4_1);
+        const bool is_primary_attn_kv = !no_alloc && !other && !is_mla && (name_tag == nullptr || name_tag[0] == '\0') && !layers.empty();
+        if (ecfg.enabled && is_q4_kv && is_primary_attn_kv) {
+            std::vector<int32_t> layer_ids;
+            std::vector<int32_t> dk_vec;
+            std::vector<int32_t> dv_vec;
+            layer_ids.reserve(layers.size());
+            dk_vec.reserve(layers.size());
+            dv_vec.reserve(layers.size());
+            for (const auto & l : layers) {
+                layer_ids.push_back(l.il);
+                dk_vec.push_back(l.k ? (int32_t)l.k->ne[0] : 0);
+                dv_vec.push_back(l.v ? (int32_t)l.v->ne[0] : 0);
+            }
+            engram = std::make_unique<llama_kv_engram>(ecfg, layer_ids, kv_size, n_stream, dk_vec, dv_vec);
+            for (auto & l : layers) {
+                if (l.k) {
+                    l.k->extra = engram->get_attn_hook(l.il);
+                }
+            }
+        }
+    }
+
     // TODO: refactor [TAG_KV_CACHE_SHARE_CELLS]
     if (other) {
         n_embd_head_k_all = other->n_embd_head_k_all;
@@ -427,6 +454,10 @@ void llama_kv_cache::clear(bool data) {
         v_heads[s] = 0;
     }
 
+    if (engram) {
+        engram->on_clear();
+    }
+
     if (data) {
         for (auto & [_, buf] : ctxs_bufs) {
             ggml_backend_buffer_clear(buf.get(), 0);
@@ -452,10 +483,30 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
     }
 
     if (seq_id >= 0) {
-        auto & cells = v_cells[seq_to_stream[seq_id]];
-        auto & head  = v_heads[seq_to_stream[seq_id]];
+        const uint32_t s = seq_to_stream[seq_id];
+        auto & cells = v_cells[s];
+        auto & head  = v_heads[s];
 
-        const uint32_t new_head = cells.seq_rm(seq_id, p0, p1);
+        uint32_t new_head = cells.size();
+        if (engram) {
+            for (uint32_t i = 0; i < cells.size(); ++i) {
+                if (!cells.pos_in(i, p0, p1)) {
+                    continue;
+                }
+                const bool had_seq = cells.seq_has(i, seq_id);
+                if (!had_seq) {
+                    continue;
+                }
+                if (cells.seq_rm(i, seq_id)) {
+                    engram->on_cell_rm(s * cells.size() + i);
+                    if (new_head == cells.size()) {
+                        new_head = i;
+                    }
+                }
+            }
+        } else {
+            new_head = cells.seq_rm(seq_id, p0, p1);
+        }
 
         // If we freed up a slot, set head to it so searching can start there.
         if (new_head != cells.size() && new_head < head) {
@@ -475,6 +526,9 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
                 }
 
                 cells.rm(i);
+                if (engram) {
+                    engram->on_cell_rm(s * cells.size() + i);
+                }
 
                 if (new_head == cells.size()) {
                     new_head = i;
@@ -485,6 +539,18 @@ bool llama_kv_cache::seq_rm(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
             if (new_head != cells.size() && new_head < head) {
                 head = new_head;
             }
+        }
+    }
+
+    // If seq_rm emptied the entire KV cache (e.g. slot reset / full compaction),
+    // perform a complete 1:1 engram reset matching standard KV-cache clear.
+    if (engram) {
+        uint32_t total_used = 0;
+        for (uint32_t s = 0; s < n_stream; ++s) {
+            total_used += v_cells[s].get_used();
+        }
+        if (total_used == 0) {
+            engram->on_clear();
         }
     }
 
@@ -591,16 +657,30 @@ void llama_kv_cache::seq_keep(llama_seq_id seq_id) {
 
     GGML_ASSERT(seq_id >= 0 && (size_t) seq_id < seq_to_stream.size());
 
-    auto & cells = v_cells[seq_to_stream[seq_id]];
-    auto & head  = v_heads[seq_to_stream[seq_id]];
+    const uint32_t s = seq_to_stream[seq_id];
+    auto & cells = v_cells[s];
+    auto & head  = v_heads[s];
 
     uint32_t new_head = cells.size();
 
     for (uint32_t i = 0; i < cells.size(); ++i) {
         if (cells.seq_keep(i, seq_id)) {
+            if (engram) {
+                engram->on_cell_rm(s * cells.size() + i);
+            }
             if (new_head == cells.size()) {
                 new_head = i;
             }
+        }
+    }
+
+    if (engram) {
+        uint32_t total_used = 0;
+        for (uint32_t si = 0; si < n_stream; ++si) {
+            total_used += v_cells[si].get_used();
+        }
+        if (total_used == 0) {
+            engram->on_clear();
         }
     }
 
@@ -1213,6 +1293,12 @@ void llama_kv_cache::apply_ubatch(const slot_info & sinfo, const llama_ubatch & 
         }
     }
 
+    if (engram) {
+        for (uint32_t s = 0; s < sinfo.n_stream(); ++s) {
+            engram->on_apply_ubatch(ubatch, sinfo.idxs[s], sinfo.strm[s], v_cells[sinfo.strm[s]]);
+        }
+    }
+
     // note: we want to preserve the invariant that all positions between [pos_min, pos_max] for each sequence
     //       will be present in the cache. so we have to purge any position which is less than those we would overwrite
     //       ref: https://github.com/ggml-org/llama.cpp/pull/13746#issuecomment-2916057092
@@ -1526,7 +1612,11 @@ ggml_tensor * llama_kv_cache::cpy_k(ggml_context * ctx, ggml_tensor * k_cur, ggm
     }
 
     // store the current K values into the cache
-    return ggml_set_rows(ctx, k, k_cur, k_idxs);
+    ggml_tensor * res = ggml_set_rows(ctx, k, k_cur, k_idxs);
+    if (engram) {
+        res->extra = engram->get_write_hook(il, false);
+    }
+    return res;
 }
 
 ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggml_tensor * v_idxs, int32_t il, const slot_info & sinfo) const {
@@ -1561,7 +1651,11 @@ ggml_tensor * llama_kv_cache::cpy_v(ggml_context * ctx, ggml_tensor * v_cur, ggm
             v = ggml_reshape_2d(ctx, v, n_embd_gqa, kv_size*n_stream);
         }
 
-        return ggml_set_rows(ctx, v, v_cur, v_idxs);
+        ggml_tensor * res = ggml_set_rows(ctx, v, v_cur, v_idxs);
+        if (engram) {
+            res->extra = engram->get_write_hook(il, true);
+        }
+        return res;
     }
 
     if (ggml_row_size(v_cur->type, n_embd_gqa) == v_cur->nb[2]) {

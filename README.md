@@ -1,103 +1,175 @@
-# llama.cpp
+# llamaEXL3-cpp
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+A high-performance `llama.cpp` fork (anchored on upstream `ggml-org/llama.cpp@986cb96a`) engineered for native **EXL3 (MCG Trellis) quantization** on CUDA and CPU, **native multi-adapter Qwen4 recurrent looping (`T=2/3`)**, and **5-order BF16 KV-cache engram residual repair** with **CUDA Graph capture**, a **Tier-1 GDDR6X hot-engram mirror**, and **1:1 KV-cache compaction/reload lifecycle resets**.
 
-<div align="center">
+Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](README.llama.cpp.md).
 
-<b>LLM inference in C/C++</b>
+---
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+## Key Capabilities
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+1. **Native EXL3 (MCG Trellis) Quantization Backend**
+   - Full CPU (`ggml/src/ggml-cpu/exl3.cpp`, `exl3.h`) and CUDA (`ggml/src/ggml-cuda/exl3.cu`, `exl3-gemv.cu`, `exl3-gemm.cu`, `exl3.cuh`) kernels for `EXL3GGUF` weights.
+   - Companion zero-dependency Rust converter in [`tools/exl3-gguf-rs/`](tools/exl3-gguf-rs/) for packing EXL3 checkpoints into `.EXL3GGUF`.
+   - Codec specification and source audit in [`docs/exl3/EXL3-CODEC-CONTRACT.md`](docs/exl3/EXL3-CODEC-CONTRACT.md) and [`docs/exl3/EXL3-SOURCE-AUDIT.md`](docs/exl3/EXL3-SOURCE-AUDIT.md).
 
-</div>
+2. **Native Multi-Adapter Qwen4 Loop Engine (`src/models/qwen4exp-loop.h`, `qwen4exp.cpp`)**
+   - Supports zero-LoRA and LoRA recurrent looping adapters directly in `llama-server` / `llama-cli` with zero Python runtime dependency:
+     - **`sliderforthewin` v2.2** (`ckpt_best_alesha_v3.safetensors`, `T=3`, `s_hat=rms_match`, `loop_cd_ref=first`, `45.00 MiB`, recommended default)
+     - **`0xBakeer` Loop4-HC v3.0** (`loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors`, `T=3`, `Depth-AttnRes`, `GroupedOnePlusRMSNorm`, `65.01 MiB`)
+     - **`halofx` Qwen4-Looping** (`adapter.safetensors`, `T=2`, `L16..23`, `exit_gate=0.2744`, `3.00 MiB`)
+     - **`xupremix` legacy SFT LoRA** (`ckpt_final.safetensors`, `T=3`, `coda_start=32`)
+     - **`stock`** (`T=1`, frozen base model)
 
-## Description
+3. **5-Order BF16 KV-Cache Engram Repair (`src/llama-kv-engram.cpp`, `ggml-cuda/fattn-engram.cu`, `set-rows.cu`)**
+   - Compensates for `Q4_0` KV-cache quantization (`-ctk q4_0 -ctv q4_0`) using 5-order BF16 residual engrams (Unigram, Bigram, Trigram, Quadgram, Infini-gram) governed by the dynamic parameter controller:
+     $$P_E(t) = N_{KV}(t) \times R(t)$$
+   - **Zero-Sync `SET_ROWS` Capture**: Batched pinned D2H gather on prefill (`k_engram_gather_qrows`) and 1-block CUDA-graph-capturable decode staging (`k_engram_stage_write_1row`) drained once per token in `llama_kv_engram::on_apply_ubatch()`.
+   - **Fused Q4+BF16 Engram FlashAttention**: 32-cell warp-ballot QSA sparsity skip (`__ballot_sync` + `__ffs` + `live &= live - 1` + `__ldg`), skipping masked KV cells without barrier overhead.
+   - **Full CUDA Graph Capture & Replay with `LLAMA_KV_ENGRAM=1`**: Fixed-address pre-registered zero-copy pointers (`zc_k_ids_flat_`, `zc_v_ids_flat_`, `zc_meta_`, `ram_slab_`, `vram_sync_`).
+   - **3-Tier Memory Hierarchy**:
+     - **Tier-1 GDDR6X Hot-Engram Mirror** (`LLAMA_KV_ENGRAM_VRAM_MB=384`, `393,216` BF16 slots @ `1,008 GB/s`, synced inside the captured CUDA Graph via `k_engram_sync_vram_slots` + `k_engram_clear_vram_sync`)
+     - **Tier-2 Host RAM Hot Cache** (`LLAMA_KV_ENGRAM_RAM_MB=1024`, `1,048,576` slots, Clock-LRU)
+     - **Tier-3 NVMe Overflow Arena** (`LLAMA_KV_ENGRAM_NVME_MB=8192`, `8,388,608` slots, async prefetch)
+   - **1:1 KV-Cache Compaction & Reload Reset** (`src/llama-kv-cache.cpp`, `src/llama-kv-engram.cpp`):
+     - Partial prefix-preserving compaction (`seq_rm` / `seq_keep` with remaining cells) invokes `engram->on_cell_rm()`, nulling removed GPU zero-copy IDs, releasing `active_refcount_`, and contracting `P_E(t)`.
+     - Full slot clear, disjoint session (`LCP=0`), full compaction, or model reload (`total_used == 0`) invokes `engram->on_clear()`, wiping all 5 order maps, RAM slab index, `vram_sync_`, GPU zero-copy cell tables, NVMe cursor, refcounts, and controller EMAs (`kv_engram: RESET complete`).
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+---
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+## System Architecture
 
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+```text
+╔════════════════════════════════════════════════════════════════════════════════════════════════╗
+║  RTX 3090 Ti (24,564 MiB GDDR6X @ 1,008 GB/s) :: llama-server :8202 (serve-exl3.sh, -np 1)     ║
+║  Model: Qwen4-35B-A3B EXL3 4bpw (17.8 GiB) + sliderforthewin v2.2 T=3 (45 MiB, rms_match)      ║
+╠════════════════════════════════════════════════════════════════════════════════════════════════╣
+║                                                                                                ║
+║  ┌──────────────────────────────────────┐       ┌───────────────────────────────────────────┐  ║
+║  │  SET_ROWS (set-rows.cu)              │       │  CUDA Graph Capture & Replay (ENGRAM=1)   │  ║
+║  │  - Prefill (nr>1): k_engram_gather   │──────▶│  - Fixed mapped ptrs: zc_{k,v}_ids_flat_, │  ║
+║  │    + 1 batched pinned D2H copy       │       │    zc_meta_, ram_slab_, vram_sync_        │  ║
+║  │  - Decode (nr=1): 1-blk zero-sync    │       │  - k_engram_sync_vram_slots (dirty-only)  │  ║
+║  │    k_engram_stage_write_1row         │       │  - k_engram_clear_vram_sync               │  ║
+║  └──────────────────┬───────────────────┘       └─────────────────────┬─────────────────────┘  ║
+║                     │ drained once/tok in on_apply_ubatch()           │                        ║
+║                     ▼                                                 ▼                        ║
+║  ┌──────────────────────────────────────┐       ┌───────────────────────────────────────────┐  ║
+║  │  GPU KV + GDN + Indexer (1,742 MiB)  │       │  Tier-1 Hot-Engram Mirror (384 MiB VRAM)  │  ║
+║  │  - CUDA0 KV: 1,296 MiB (Q4_0, 128K)  │       │  - d_vram_slab: 393,216 BF16 slots (1 KiB)│  ║
+║  │  - CUDA0 Rec/Idx: 324+122 MiB        │       │  - 1,008 GB/s local GDDR6X read path      │  ║
+║  └──────────────────┬───────────────────┘       └─────────────────────┬─────────────────────┘  ║
+║                     │ Q4_0 K/V + QSA mask                             │ BF16 residuals (5-ord) ║
+║                     └────────────────────────┐ ┌──────────────────────┘                        ║
+║                                              ▼ ▼                                               ║
+║  ┌──────────────────────────────────────────────────────────────────────────────────────────┐  ║
+║  │  Fused Q4+BF16 Engram FlashAttention (fattn-engram.cu)                                   │  ║
+║  │  - 32-cell warp-ballot QSA mask skip (__ballot_sync + __ffs + live &= live - 1 + __ldg)  │  ║
+║  │  - Split-K decode: 43.84 tok/s (20 ctx), 38.02 tok/s (22.7K ctx) | K/V MSE: -100.00%     │  ║
+║  └──────────────────────────────────────────────────────────────────────────────────────────┘  ║
+╠════════════════════════════════════════════════════════════════════════════════════════════════╣
+║  HOST RAM + NVMe CONTROL PLANE (llama-kv-engram.cpp + llama-kv-cache.cpp)                      ║
+║                                                                                                ║
+║  ┌──────────────────────────────┐  dirty IDs   ┌────────────────────────────────────────────┐  ║
+║  │  5-Order Dynamic Controller  │─────────────▶│  Tier-2 RAM Hot Cache: 1,024 MiB (1M slots)│  ║
+║  │  P_E(t) = N_KV(t) * R(t)     │              │  Tier-3 NVMe Arena:    8,192 MiB (8M slots)│  ║
+║  │  Orders: 1, 2, 3, 4, Infini  │              │  Clock-LRU + async prefetch (100% RAM hit) │  ║
+║  └──────────────▲───────────────┘              └────────────────────────────────────────────┘  ║
+║                 │ 1:1 Lifecycle Reset Hooks                                                    ║
+║  ┌──────────────┴───────────────────────────────────────────────────────────────────────────┐  ║
+║  │  seq_rm / seq_keep / clear / model reload -> on_cell_rm() (partial) | on_clear() (used=0)│  ║
+║  │  Wipes 5 order_maps, zc_*_ids_flat_, RAM index, vram_sync_, NVMe cursor, refcounts, EMAs │  ║
+║  └──────────────────────────────────────────────────────────────────────────────────────────┘  ║
+╚════════════════════════════════════════════════════════════════════════════════════════════════╝
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+---
 
-Once installed:
+## Verified Benchmarks (RTX 3090 Ti 24 GiB, Qwen4-35B-A3B EXL3 4bpw, `sliderforthewin v2.2`, `T=3`)
+
+| Workload / Metric | Unoptimized CPU-KV Baseline | Optimized (`ENGRAM=0` control) | Optimized (`ENGRAM=1`, `VRAM_MB=384`) | Notes |
+| :--- | :--- | :--- | :--- | :--- |
+| Short Decode (`20` tok) | `16.35 tok/s` (`61.16 ms/tok`) | `44.29 tok/s` (`22.58 ms/tok`) | **`43.84 tok/s`** (`22.81 ms/tok`) | **`+0.23 ms/tok` (`1.0%`)** engram overhead (`2.68x` vs baseline) |
+| Live `:8202` Short Decode | `11.33 tok/s` | -- | **`42.81 - 43.38 tok/s`** | **`3.83x`** live speedup |
+| Long Decode (`22,717` tok) | `8.76 tok/s` (`114.16 ms/tok`) | `40.93 tok/s` (`24.43 ms/tok`) | **`38.02 tok/s`** (`26.30 ms/tok`) | **`+1.87 ms/tok` (`7.6%`)** engram overhead (`4.34x` vs baseline) |
+| Long Prefill (`22,717` tok) | `173.36 tok/s` (`131.04 s`) | -- | **`246.29 tok/s`** (`92.24 s`) | `tiles=0`, zero CPU rescans |
+| Q4 KV Reconstruction @ `22.7K` | `rel-RMSE 0.0857 -> 0.00014` | Raw Q4 (`0.08574 / 0.08503`) | **`0.00014 / 0.00014` (`MSE -100.00%`)** | `RAM_hits=3,075,579 (100.00%)`, `P_E=610,111,281 (R=1.4532)` |
+| Real `omp-loop` 3-Task Agent Suite | `369 s` (`6m09s`) | -- | **`182 s` (`3m02s`, `3/3 PASS`)** | `36.17 - 39.45 tok/s` @ `11K` ctx, `0` tool errors, `0` XML hallucinations |
+
+---
+
+## Quick Start
+
+### 1. Build `llamaEXL3-cpp` (CUDA)
 
 ```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+# Defaults to CUDA_ARCH=86 (RTX 3090 / 3090 Ti). Override for your GPU (e.g. CUDA_ARCH=89 for RTX 4090).
+CUDA_ARCH=86 ./scripts/build-cuda.sh
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+### 2. (Optional) Build the Rust `EXL3 -> EXL3GGUF` Converter
 
-## Documentation
+```sh
+cargo build --release --manifest-path tools/exl3-gguf-rs/Cargo.toml
+```
 
-#### Tools
+### 3. Download & Verify Qwen4 Loop Adapters
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
-- [GBNF grammars](grammars/README.md)
+```sh
+./scripts/download-loop-adapters.sh
+```
 
-#### Development
+| Profile | Hugging Face Repo | File | Verified SHA-256 |
+| :--- | :--- | :--- | :--- |
+| `sliderforthewin` (default, `T=3`) | `sliderforthewin/Looped-Qwen4-35B-A3B` | `ckpt_best_alesha_v3.safetensors` | `81018c42c6306985eb6dbe535affc3f3954b86e3c8c95ea44101acef05478130` |
+| `0xbakeer` (`T=3`) | `0xBakeer/Loop4-HC-v3.0-Qwen4-35B-A3B` | `loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors` | `4911eb3d5a60cf3180ec8a47d392547c050e84a1395c139c289a198360e8c151` |
+| `halofx` (`T=2`) | `halofx/Qwen4-35B-A3B-Looping-Adapter` | `adapter.safetensors` | `4ea16df1a5733d08c03d3d92845636d8f5f300ddf807a3cbe6c62cb3238a3647` |
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+### 4. Serve with GPU-KV + Tier-1 GDDR6X Engrams
 
-## Contributing
+```sh
+MODEL_PATH=/path/to/Qwen4-35B-A3B-EXL3-4bpw.EXL3GGUF \
+PLE_ENGRAM_PATH=/path/to/Qwen4-35B-A3B-engram-BF16.gguf_file \
+./scripts/serve-exl3.sh
+```
 
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
+Switch loop adapters cleanly on the configured port without affecting other `llama-server` instances:
 
-## Acknowledgements
+```sh
+./scripts/switch-loop-adapter.sh sliderforthewin 3
+./scripts/switch-loop-adapter.sh 0xbakeer 3
+./scripts/switch-loop-adapter.sh halofx 2
+./scripts/switch-loop-adapter.sh stock
+```
 
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+### 5. `omp` Agent Integration (`configs/omp/`)
+
+- Copy [`configs/omp/models.yml`](configs/omp/models.yml) to your `omp` profile (`~/.omp/profiles/llama-loop/agent/models.yml`). `contextWindow: 131072` matches `-c 131072` on a 24 GiB GPU.
+- Apply the clean Qwen4 sampling settings in [`configs/omp/sampling-qwen4.yml`](configs/omp/sampling-qwen4.yml). **Important**: keep `presencePenalty: 0` and `repetitionPenalty: 1`; non-zero penalties trigger severe reasoning spirals and corrupted `edit` tool calls on looped Qwen4.
+- Install [`configs/omp/omp-loop`](configs/omp/omp-loop) into `~/.local/bin/omp-loop` for a fail-closed loopback wrapper.
+
+---
+
+## Environment Variables Reference
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `LLAMA_LOOP_PROFILE` | `sliderforthewin` | Adapter preset: `sliderforthewin`, `0xbakeer`, `halofx`, `xupremix`, `stock` |
+| `LLAMA_LOOP_ADAPTER` | (profile-selected) | Explicit path to loop `.safetensors` file (overrides `LLAMA_LOOP_PROFILE`) |
+| `LLAMA_LOOP_PASSES` | `3` (`2` for `halofx`) | Recurrent loop pass count `T` |
+| `LLAMA_KV_ENGRAM` | `1` | Enable (`1`) or disable (`0`, benchmarking only) 5-order BF16 KV-cache engram repair |
+| `LLAMA_KV_ENGRAM_VRAM_MB` | `384` | Tier-1 GDDR6X hot-engram mirror budget in MiB (`393,216` slots at `384 MiB`) |
+| `LLAMA_KV_ENGRAM_RAM_MB` | `1024` | Tier-2 pinned host RAM hot-cache budget in MiB |
+| `LLAMA_KV_ENGRAM_NVME_MB` | `8192` | Tier-3 NVMe overflow arena size in MiB |
+| `LLAMA_KV_ENGRAM_PATH` | `./kv-engram.bf16` | Backing file path for the Tier-3 NVMe arena |
+| `LLAMA_KV_ENGRAM_TAU` | `0.035` | Base dynamic residual threshold (`tau_base`) |
+| `LLAMA_KV_ENGRAM_STATS` | `1` | Log engram reconstruction and reset telemetry (`kv_engram: RESET complete`) |
+| `MODEL_PATH` | `./weights/Qwen4-35B-A3B-EXL3-4bpw.EXL3GGUF` | Path to `.EXL3GGUF` weights |
+| `PLE_ENGRAM_PATH` | `./weights/engram/Qwen4-35B-A3B-engram-BF16.gguf_file` | Optional PLE BF16 engram shard path (omitted automatically if unset/absent) |
+| `CTX_SIZE` | `131072` | Unified GPU KV context window (`128K` leaves `~850 MiB` free on 24 GiB RTX 3090 Ti with `384 MiB` Tier-1 mirror) |
+
+---
+
+## License
+
+Built on [`ggml-org/llama.cpp`](https://github.com/ggml-org/llama.cpp) under the MIT License (see [`LICENSE`](LICENSE)).

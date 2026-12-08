@@ -113,6 +113,8 @@ GGML_API void iq2xs_free_impl(enum ggml_type type);
 GGML_API void iq3xs_init_impl(int grid_size);
 GGML_API void iq3xs_free_impl(int grid_size);
 
+GGML_API void ggml_exl3_dequantize_row_group(const void * GGML_RESTRICT data, int64_t K, int64_t N, int bits, bool is_mcg, int64_t g, float * GGML_RESTRICT y);
+
 #ifdef __cplusplus
 }
 #endif

@@ -12,6 +12,7 @@
 #include "binary-ops.h"
 #include "vec.h"
 #include "ops.h"
+#include "exl3.h"
 #include "ggml.h"
 #include "common.h"
 #include "tiled/tiled.h"
@@ -305,6 +306,20 @@ static const struct ggml_type_traits_cpu type_traits_cpu[GGML_TYPE_COUNT] = {
         .vec_dot_type             = GGML_TYPE_F32,
         .nrows                    = 1,
     },
+    [GGML_TYPE_EXL3_2] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_3] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_4] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_5] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_6] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_7] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_8] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_2] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_3] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_4] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_5] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_6] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_7] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
+    [GGML_TYPE_EXL3_MCG_8] = { .from_float = NULL, .vec_dot = NULL, .vec_dot_type = GGML_TYPE_F32, .nrows = 1 },
     [GGML_TYPE_Q2_K] = {
         .from_float               = quantize_row_q2_K,
         .vec_dot                  = ggml_vec_dot_q2_K_q8_K,
@@ -1351,6 +1366,13 @@ void ggml_compute_forward_mul_mat(
         return;
     }
 
+    if (ggml_exl3_bits(src0->type)) {
+        if (!ggml_cpu_exl3_mul_mat(params, dst)) {
+            ggml_cpu_exl3_mul_mat_ref(params, dst);
+        }
+        return;
+    }
+
     // If tiled is supported, it will execute the full op here and we return
     if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
         ggml_compute_forward_mul_mat_scale(params, dst);
@@ -1697,6 +1719,13 @@ static void ggml_compute_forward_mul_mat_id(
     const struct ggml_tensor * src0 = dst->src[0];
     const struct ggml_tensor * src1 = dst->src[1];
     const struct ggml_tensor * ids = dst->src[2];
+
+    if (ggml_exl3_bits(src0->type)) {
+        if (!ggml_cpu_exl3_mul_mat(params, dst)) {
+            ggml_cpu_exl3_mul_mat_ref(params, dst);
+        }
+        return;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -3037,6 +3066,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT:
                     {
+                        if (ggml_exl3_bits(node->src[0]->type)) {
+                            cur = ggml_cpu_exl3_work_size(node, n_tasks);
+                            break;
+                        }
                         const enum ggml_type vec_dot_type = type_traits_cpu[node->src[0]->type].vec_dot_type;
                         if (node->src[1]->type != vec_dot_type) {
                             cur = ggml_row_size(vec_dot_type, ggml_nelements(node->src[1]));
@@ -3047,6 +3080,10 @@ struct ggml_cplan ggml_graph_plan(
                     } break;
                 case GGML_OP_MUL_MAT_ID:
                     {
+                        if (ggml_exl3_bits(node->src[0]->type)) {
+                            cur = ggml_cpu_exl3_work_size(node, n_tasks);
+                            break;
+                        }
                         cur = 0;
                         const struct ggml_tensor * src0 = node->src[0];
                         const struct ggml_tensor * src1 = node->src[1];

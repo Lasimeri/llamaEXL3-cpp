@@ -830,6 +830,22 @@ struct llama_model {
 
     llama_weight_scales w_scales;
 
+    // EXL3 trellis weights: per-weight .suh [K(,E)] / .svh [N(,E)] side vectors and shared 128x128 Hadamard
+    struct exl3_side {
+        struct ggml_tensor * suh = nullptr;
+        struct ggml_tensor * svh = nullptr;
+    };
+    struct ggml_tensor * exl3_had128 = nullptr;
+    std::unordered_map<const struct ggml_tensor *, exl3_side> exl3_sides;
+    const exl3_side * exl3_side_of(const struct ggml_tensor * w) const {
+        if (!w) { return nullptr; }
+        auto it = exl3_sides.find(w);
+        if (it == exl3_sides.end() && w->view_src) {
+            it = exl3_sides.find(w->view_src);
+        }
+        return it == exl3_sides.end() ? nullptr : &it->second;
+    }
+
     // see llama_model_set_attn_rot
     bool attn_rot = true;
 
@@ -1066,6 +1082,14 @@ struct llama_model {
 
     // apply Hadamard transform to the lightning indexer keys
     virtual bool lid_k_hdmd() const { return false; }
+
+    // the layer whose weights cache slot il uses
+    // looped architectures run some layers more than once and give each later pass its own cache slot
+    virtual int layer_phys(int il) const { return il; }
+
+    // number of layers that hold weights, the unit of n_gpu_layers and tensor_split
+    // cache slots that alias another layer follow the device of that layer
+    int n_layer_offload() const;
 
     ggml_cgraph * build_graph(const llm_graph_params & params) const;
 

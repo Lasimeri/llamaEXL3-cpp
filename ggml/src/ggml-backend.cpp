@@ -1412,6 +1412,25 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         }
     }
 
+    // Pin GET_ROWS reading from a pre-allocated host table (e.g. host-RAM KV/idx cache views)
+    // to the host buffer's backend whenever the gathered output is smaller than the source table,
+    // avoiding full-table host-to-device PCIe copies just to index a subset of rows.
+    if (tensor->op == GGML_OP_GET_ROWS && tensor->src[0] != NULL) {
+        const struct ggml_tensor * src0 = tensor->src[0];
+        const struct ggml_tensor * base = src0;
+        while (base->view_src != NULL) {
+            base = base->view_src;
+        }
+        if (base->buffer != NULL && ggml_backend_buffer_is_host(base->buffer) &&
+                ggml_nbytes(src0) > ggml_nbytes(tensor)) {
+            int src_backend_id = ggml_backend_sched_backend_from_buffer(sched, base, tensor);
+            if (src_backend_id != -1) {
+                SET_CAUSE(tensor, "1.getr");
+                return src_backend_id;
+            }
+        }
+    }
+
     return -1;
 }
 

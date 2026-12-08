@@ -5,3 +5,4 @@
 #define CUDA_SET_ROWS_BLOCK_SIZE 256
 
 void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
+bool ggml_cuda_kv_engram_prepare_write_graph(ggml_tensor * dst);

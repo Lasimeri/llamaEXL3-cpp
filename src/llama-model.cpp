@@ -1945,15 +1945,20 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
         splits[i] = split_sum != 0.0f ? splits[i] / split_sum : float(i + 1) / n_devices();
     }
 
-    const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);
-    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_all + 1);
+    // the splits are over the layers that hold weights, a cache slot that aliases another layer (looped
+    // architectures) goes to the device of that layer so that its KV stays next to the weights it uses
+    const int n_layer_off = n_layer_offload();
+
+    const int i_gpu_start = std::max(n_layer_off + 1 - n_gpu_layers, 0);
+    const int act_gpu_layers = devices.empty() ? 0 : std::min(n_gpu_layers, n_layer_off + 1);
     auto get_layer_buft_list = [&](int il) -> llama_model::impl::layer_dev {
         const bool is_swa = il < n_layer_all && hparams.is_swa(il);
-        if (il < i_gpu_start || (il - i_gpu_start) >= act_gpu_layers) {
+        const int ip = il < n_layer_all ? layer_phys(il) : n_layer_off;
+        if (ip < i_gpu_start || (ip - i_gpu_start) >= act_gpu_layers) {
             LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(cpu_dev), is_swa);
             return {cpu_dev, &pimpl->cpu_buft_list};
         }
-        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(il - i_gpu_start)/act_gpu_layers) - splits.begin();
+        const int layer_gpu = std::upper_bound(splits.begin(), splits.begin() + n_devices(), float(ip - i_gpu_start)/act_gpu_layers) - splits.begin();
         auto * dev = devices.at(layer_gpu).dev;
         LLAMA_LOG_DEBUG("load_tensors: layer %3d assigned to device %s, is_swa = %d\n", il, ggml_backend_dev_name(dev), is_swa);
         return {dev, &pimpl->gpu_buft_list.at(dev)};
@@ -2004,6 +2009,16 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
             }
         }
         post_arch_tensors(ml);
+
+        if (ml.get_tensor_meta(tn(LLM_TENSOR_EXL3_HAD128, "weight").str().c_str()) != nullptr) {
+            const int had_flags = exl3_sides.empty() ? (TENSOR_NOT_REQUIRED | llama_model_loader::TENSOR_SKIP) : 0;
+            exl3_had128 = create_tensor(tn(LLM_TENSOR_EXL3_HAD128, "weight"), {128, 128}, had_flags);
+            LLAMA_LOG_INFO("%s: EXL3 weights: %zu tensors with .suh/.svh side vectors, shared 128-block Hadamard loaded\n",
+                    __func__, exl3_sides.size());
+        } else if (!exl3_sides.empty()) {
+            LLAMA_LOG_INFO("%s: EXL3 weights: %zu tensors with .suh/.svh side vectors (fused WHT128 glue)\n",
+                    __func__, exl3_sides.size());
+        }
     }
 
     ml.done_getting_tensors();
@@ -2583,6 +2598,35 @@ ggml_tensor * llama_model_base::create_tensor(llama_model_loader & ml, const LLM
         }
     }
 
+    // EXL3 trellis weights carry .suh [K(,E)] and .svh [N(,E)] side vectors (F32 or F16).
+    if ((t != nullptr && ggml_exl3_bits(t->type) != 0) || (t == nullptr && (flags & llama_model_loader::TENSOR_SKIP))) {
+        const LLM_TN_IMPL tn_suh(tn.arch, tn.tensor, "suh", tn.bid, tn.xid);
+        const LLM_TN_IMPL tn_svh(tn.arch, tn.tensor, "svh", tn.bid, tn.xid);
+        const ggml_tensor * suh_meta = ml.get_tensor_meta(tn_suh.str().c_str());
+        const ggml_tensor * svh_meta = ml.get_tensor_meta(tn_svh.str().c_str());
+        if (suh_meta != nullptr || svh_meta != nullptr) {
+            if (!suh_meta || !svh_meta) {
+                throw std::runtime_error(format("EXL3 weight '%s' must have both .suh and .svh side tensors", tn.str().c_str()));
+            }
+            ggml_tensor * suh = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn_suh, {suh_meta->ne[0], suh_meta->ne[1], suh_meta->ne[2], suh_meta->ne[3]}, scale_flags);
+            ggml_tensor * svh = ml.create_tensor(
+                hparams, &pimpl->cpu_buft_list, pimpl->dev_input.buft_list, pimpl->dev_output.buft_list, buft_list_layer,
+                tn_svh, {svh_meta->ne[0], svh_meta->ne[1], svh_meta->ne[2], svh_meta->ne[3]}, scale_flags);
+            if (t != nullptr) {
+                if (!suh || !svh) {
+                    throw std::runtime_error(format("EXL3 weight '%s' failed to create .suh/.svh side tensors", t->name));
+                }
+                if ((suh->type != GGML_TYPE_F32 && suh->type != GGML_TYPE_BF16 && suh->type != GGML_TYPE_F16) ||
+                    (svh->type != GGML_TYPE_F32 && svh->type != GGML_TYPE_BF16 && svh->type != GGML_TYPE_F16)) {
+                    throw std::runtime_error(format("EXL3 side tensors for '%s' must be F32, BF16, or F16", t->name));
+                }
+                exl3_sides[t] = { suh, svh };
+            }
+        }
+    }
+
     return t;
 }
 
@@ -2616,6 +2660,14 @@ size_t llama_model::n_devices() const {
 
 const float * llama_model::tensor_split() const {
     return params.tensor_split;
+}
+
+int llama_model::n_layer_offload() const {
+    int n = 0;
+    for (int il = 0; il < (int) hparams.n_layer_all; ++il) {
+        n = std::max(n, layer_phys(il) + 1);
+    }
+    return n;
 }
 
 uint32_t llama_model::n_gpu_layers() const {
@@ -3735,6 +3787,10 @@ int32_t llama_model_n_embd_out(const llama_model * model) {
 
 int32_t llama_model_n_layer(const llama_model * model) {
     return model->hparams.n_layer();
+}
+
+int32_t llama_model_n_layer_offload(const llama_model * model) {
+    return model->n_layer_offload();
 }
 
 int32_t llama_model_n_layer_nextn(const llama_model * model) {

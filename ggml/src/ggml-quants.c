@@ -5759,6 +5759,20 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
         case GGML_TYPE_I16:
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
+        case GGML_TYPE_EXL3_2:
+        case GGML_TYPE_EXL3_3:
+        case GGML_TYPE_EXL3_4:
+        case GGML_TYPE_EXL3_5:
+        case GGML_TYPE_EXL3_6:
+        case GGML_TYPE_EXL3_7:
+        case GGML_TYPE_EXL3_8:
+        case GGML_TYPE_EXL3_MCG_2:
+        case GGML_TYPE_EXL3_MCG_3:
+        case GGML_TYPE_EXL3_MCG_4:
+        case GGML_TYPE_EXL3_MCG_5:
+        case GGML_TYPE_EXL3_MCG_6:
+        case GGML_TYPE_EXL3_MCG_7:
+        case GGML_TYPE_EXL3_MCG_8:
             // nothing to validate
             break;
         default:
@@ -5769,4 +5783,44 @@ bool ggml_validate_row_data(enum ggml_type type, const void * data, size_t nbyte
     }
 
     return true;
+}
+
+static inline float ggml_exl3_mul1_decode(uint32_t code) {
+    const uint32_t x = code * 0x83DCD12Du;
+    const uint32_t s = (x & 0xffu) + ((x >> 8) & 0xffu) + ((x >> 16) & 0xffu) + ((x >> 24) & 0xffu) + 0x6400u;
+    const float h = GGML_FP16_TO_FP32((ggml_fp16_t) s);
+    const float v = h * GGML_FP16_TO_FP32((ggml_fp16_t) 0x1eee) + GGML_FP16_TO_FP32((ggml_fp16_t) 0xc931);
+    return GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(v));
+}
+
+static inline float ggml_exl3_mcg_decode(uint32_t code) {
+    uint32_t x = code * 0xCBAC1FEDu;
+    x = (x & 0x8fff8fffu) ^ 0x3b603b60u;
+    const float a = GGML_FP16_TO_FP32((ggml_fp16_t) (x & 0xffffu));
+    const float b = GGML_FP16_TO_FP32((ggml_fp16_t) (x >> 16));
+    return GGML_FP16_TO_FP32(GGML_FP32_TO_FP16(a + b));
+}
+
+void ggml_exl3_dequantize_row_group(const void * GGML_RESTRICT data, int64_t K, int64_t N, int bits, bool is_mcg, int64_t g, float * GGML_RESTRICT y) {
+    assert(bits >= 2 && bits <= 8 && K % 16 == 0 && N % 16 == 0 && g >= 0 && 16 * g < N);
+    const int64_t kt = K / 16;
+    const int64_t nt = N / 16;
+    const int nw = 8 * bits;
+    const int nbits = 256 * bits;
+    const uint32_t * base = (const uint32_t *) data;
+    for (int64_t ki = 0; ki < kt; ++ki) {
+        const uint32_t * w = base + (ki * nt + g) * nw;
+        for (int t = 0; t < 256; ++t) {
+            const int b0 = ((t + 257) * bits - 16) % nbits;
+            const int i0 = b0 >> 5;
+            const int sh = b0 & 31;
+            const uint64_t c = ((uint64_t) w[i0] << 32) | (uint64_t) w[(i0 + 1) % nw];
+            const uint32_t code = (uint32_t) ((c >> (48 - sh)) & 0xffffu);
+            const int lane = t >> 3;
+            const int j = t & 7;
+            const int row = 2 * (lane & 3) + (j & 1) + 8 * ((j >> 1) & 1);
+            const int col = 2 * (lane >> 3) + ((lane >> 2) & 1) + 8 * (j >> 2);
+            y[(int64_t) col * K + ki * 16 + row] = is_mcg ? ggml_exl3_mcg_decode(code) : ggml_exl3_mul1_decode(code);
+        }
+    }
 }

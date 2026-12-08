@@ -782,6 +782,118 @@ static const struct ggml_type_traits type_traits[GGML_TYPE_COUNT] = {
         .to_float                 = (ggml_to_float_t) dequantize_row_f8_e4m3,
         .from_float_ref           = (ggml_from_float_t) quantize_row_f8_e4m3_ref,
     },
+    [GGML_TYPE_EXL3_2] = {
+        .type_name                = "exl3_2",
+        .blck_size                = 256,
+        .type_size                = 32 * 2,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_3] = {
+        .type_name                = "exl3_3",
+        .blck_size                = 256,
+        .type_size                = 32 * 3,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_4] = {
+        .type_name                = "exl3_4",
+        .blck_size                = 256,
+        .type_size                = 32 * 4,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_5] = {
+        .type_name                = "exl3_5",
+        .blck_size                = 256,
+        .type_size                = 32 * 5,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_6] = {
+        .type_name                = "exl3_6",
+        .blck_size                = 256,
+        .type_size                = 32 * 6,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_7] = {
+        .type_name                = "exl3_7",
+        .blck_size                = 256,
+        .type_size                = 32 * 7,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_8] = {
+        .type_name                = "exl3_8",
+        .blck_size                = 256,
+        .type_size                = 32 * 8,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_2] = {
+        .type_name                = "exl3_mcg_2",
+        .blck_size                = 256,
+        .type_size                = 32 * 2,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_3] = {
+        .type_name                = "exl3_mcg_3",
+        .blck_size                = 256,
+        .type_size                = 32 * 3,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_4] = {
+        .type_name                = "exl3_mcg_4",
+        .blck_size                = 256,
+        .type_size                = 32 * 4,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_5] = {
+        .type_name                = "exl3_mcg_5",
+        .blck_size                = 256,
+        .type_size                = 32 * 5,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_6] = {
+        .type_name                = "exl3_mcg_6",
+        .blck_size                = 256,
+        .type_size                = 32 * 6,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_7] = {
+        .type_name                = "exl3_mcg_7",
+        .blck_size                = 256,
+        .type_size                = 32 * 7,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
+    [GGML_TYPE_EXL3_MCG_8] = {
+        .type_name                = "exl3_mcg_8",
+        .blck_size                = 256,
+        .type_size                = 32 * 8,
+        .is_quantized             = true,
+        .to_float                 = NULL,
+        .from_float_ref           = NULL,
+    },
     [GGML_TYPE_Q2_K] = {
         .type_name                = "q2_K",
         .blck_size                = QK_K,
@@ -1386,6 +1498,20 @@ bool ggml_needs_scale(enum ggml_type type) {
         default:
             return false;
     }
+}
+
+int ggml_exl3_bits(enum ggml_type type) {
+    if (type >= GGML_TYPE_EXL3_2 && type <= GGML_TYPE_EXL3_8) {
+        return 2 + (int) (type - GGML_TYPE_EXL3_2);
+    }
+    if (type >= GGML_TYPE_EXL3_MCG_2 && type <= GGML_TYPE_EXL3_MCG_8) {
+        return 2 + (int) (type - GGML_TYPE_EXL3_MCG_2);
+    }
+    return 0;
+}
+
+bool ggml_exl3_is_mcg(enum ggml_type type) {
+    return type >= GGML_TYPE_EXL3_MCG_2 && type <= GGML_TYPE_EXL3_MCG_8;
 }
 
 const char * ggml_op_name(enum ggml_op op) {

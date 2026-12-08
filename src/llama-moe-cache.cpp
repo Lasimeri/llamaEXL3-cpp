@@ -294,7 +294,7 @@ using llama_moe_cache_scales = std::array<ggml_tensor *, LLAMA_MOE_CACHE_SCALE_C
 static std::vector<ggml_tensor *> llama_moe_cache_layer_experts(const llama_layer & layer, const llama_weight_scales * ws = nullptr, std::vector<llama_moe_cache_scales> * scales = nullptr) {
     std::vector<ggml_tensor *> res;
     for (ggml_tensor * t : { layer.ffn_gate_up_exps, layer.ffn_gate_exps, layer.ffn_up_exps, layer.ffn_down_exps }) {
-        if (t != nullptr) {
+        if (t != nullptr && ggml_exl3_bits(t->type) == 0) {
             res.push_back(t);
             if (scales != nullptr) {
                 scales->push_back({ ws->get(t), ws->get_input(t) });

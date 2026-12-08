@@ -26,6 +26,8 @@
 #include "ggml-cuda/cross-entropy-loss.cuh"
 #include "ggml-cuda/cumsum.cuh"
 #include "ggml-cuda/diag.cuh"
+#include "ggml-cuda/exl3.cuh"
+#include "ggml-kv-engram.h"
 #include "ggml-cuda/fattn.cuh"
 #include "ggml-cuda/fp8.cuh"
 #include "ggml-cuda/fusion.cuh"
@@ -66,6 +68,7 @@
 #include "ggml-cuda/dsv4-hc.cuh"
 #include "ggml-cuda/set.cuh"
 #include "ggml-cuda/set-rows.cuh"
+#include "ggml-cuda/fattn-engram.cuh"
 #include "ggml-cuda/pad_reflect_1d.cuh"
 #include "ggml-cuda/solve_tri.cuh"
 #include "ggml-cuda/tri.cuh"
@@ -2211,6 +2214,23 @@ static void ggml_cuda_mul_mat_cublas(ggml_backend_cuda_context & ctx, const ggml
     }
 }
 
+// Cached check for GGML_CUDA_CUBLAS_COMPUTE_TYPE=bf16 on BF16-capable GPUs:
+// routes batched F32 weights off FP32/TF32 mmf into cuBLAS BF16 Tensor Cores.
+static bool ggml_cuda_cublas_force_bf16(const int cc) {
+    static const bool env_bf16 = []() {
+        const char * env_c = getenv("GGML_CUDA_CUBLAS_COMPUTE_TYPE");
+        if (env_c == nullptr) {
+            return false;
+        }
+        std::string s = env_c;
+        for (char & c : s) {
+            c = (char) std::tolower((unsigned char) c);
+        }
+        return s == "bf16";
+    }();
+    return env_bf16 && fast_bf16_hardware_available(cc);
+}
+
 // returns true if a scaled matmul applied its weight scale in-kernel (mmvq/mmq epilogue or cuBLASLt fp8 fold),
 // so the caller can skip the separate ggml_cuda_op_mul_mat_scale pass
 static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -2218,6 +2238,11 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
 
     if (ggml_cuda_op_mul_mat_use_fwht(dst) && ggml_cuda_op_fwht(ctx, src1, dst)) {
         return false;
+    }
+
+    if (ggml_exl3_bits(src0->type) != 0) {
+        ggml_cuda_mul_mat_exl3(ctx, src0, src1, dst);
+        return true; // suh/svh glue is folded inside ggml_cuda_mul_mat_exl3; never run mul_mat_scale on src[2]
     }
 
     // mmvq and mmq can fold the weight scale (src[2]) into their epilogue for NVFP4 per-tensor scales, few-row mmq for F8_E4M3
@@ -2266,7 +2291,8 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
+    const bool bypass_f32_mmf = (src0->type == GGML_TYPE_F32 && ne11 >= 4 && ggml_cuda_cublas_force_bf16(cc));
+    if (!bypass_f32_mmf && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         ggml_cuda_mul_mat_f(ctx, src0, src1, nullptr, dst);
         return false;
     }
@@ -2301,6 +2327,10 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
     const ggml_tensor * src1 = dst->src[1];
     const int warp_size = ggml_cuda_info().devices[ggml_cuda_get_device()].warp_size;
 
+    if (ggml_exl3_bits(src0->type) != 0) {
+        return !ggml_is_empty(dst) && !ggml_cuda_exl3_mul_mat_id_gemv_supported(dst);
+    }
+
     if ((src1->type != GGML_TYPE_F32 && src1->type != GGML_TYPE_BF16) || dst->type != GGML_TYPE_F32) {
         return true;
     }
@@ -2323,7 +2353,8 @@ static bool ggml_cuda_mul_mat_id_needs_sync(const ggml_tensor * dst, const int c
         return false;
     }
 
-    if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+    const bool bypass_f32_mmf = (src0->type == GGML_TYPE_F32 && src1->ne[2] >= 4 && ggml_cuda_cublas_force_bf16(cc));
+    if (!bypass_f32_mmf && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
         return false;
     }
 
@@ -2338,6 +2369,15 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
     GGML_ASSERT(src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16);
     GGML_ASSERT(dst->type  == GGML_TYPE_F32);
+
+    if (ggml_is_empty(dst)) {
+        return ggml_exl3_bits(src0->type) != 0;
+    }
+
+    if (ggml_exl3_bits(src0->type) != 0 && ggml_cuda_exl3_mul_mat_id_gemv_supported(dst)) {
+        ggml_cuda_exl3_mul_mat_id_gemv(ctx, dst);
+        return true;
+    }
 
     GGML_TENSOR_BINARY_OP_LOCALS
 
@@ -2355,7 +2395,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
     }
 
     // [TAG_MUL_MAT_ID_CUDA_GRAPHS]
-    if ((src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
+    if (ggml_exl3_bits(src0->type) == 0 && (src1->type == GGML_TYPE_F32 || src1->type == GGML_TYPE_BF16) && dst->type == GGML_TYPE_F32) {
         // up to 24 tokens few-row MMQ is faster than MMQ, on DGX Spark also faster than MMVQ
         const bool use_mmq_few = ggml_cuda_should_use_mmq_few(src0, src1, ids, dst, cc);
 
@@ -2384,7 +2424,8 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
             return scale_fold;
         }
 
-        if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
+        const bool bypass_f32_mmf = (src0->type == GGML_TYPE_F32 && src1->ne[2] >= 4 && ggml_cuda_cublas_force_bf16(cc));
+        if (!bypass_f32_mmf && src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, src1->ne[2], /*mul_mat_id=*/true)) {
             ggml_cuda_mul_mat_f(ctx, src0, src1, ids, dst);
             return false;
         }
@@ -2496,6 +2537,29 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         dst_slice.nb[3]  = dst_slice.ne[2] * dst_slice.nb[2];
         dst_slice.data   = dst_data_cur;
 
+        ggml_tensor suh_slice = {};
+        ggml_tensor svh_slice = {};
+        if (ggml_exl3_bits(src0->type) != 0 && dst->src[3] != nullptr && dst->src[4] != nullptr) {
+            const ggml_tensor * suh = dst->src[3];
+            const ggml_tensor * svh = dst->src[4];
+            suh_slice = *suh;
+            suh_slice.ne[1] = 1; suh_slice.ne[2] = 1; suh_slice.ne[3] = 1;
+            suh_slice.nb[1] = suh_slice.ne[0] * suh_slice.nb[0];
+            suh_slice.nb[2] = suh_slice.nb[1];
+            suh_slice.nb[3] = suh_slice.nb[1];
+            suh_slice.data  = (char *) suh->data + i02 * suh->nb[1];
+
+            svh_slice = *svh;
+            svh_slice.ne[1] = 1; svh_slice.ne[2] = 1; svh_slice.ne[3] = 1;
+            svh_slice.nb[1] = svh_slice.ne[0] * svh_slice.nb[0];
+            svh_slice.nb[2] = svh_slice.nb[1];
+            svh_slice.nb[3] = svh_slice.nb[1];
+            svh_slice.data  = (char *) svh->data + i02 * svh->nb[1];
+
+            dst_slice.src[2] = &suh_slice;
+            dst_slice.src[3] = &svh_slice;
+        }
+
         ggml_cuda_mul_mat(ctx, &src0_slice, &src1_slice, &dst_slice);
         CUDA_CHECK(cudaGetLastError());
 
@@ -2507,7 +2571,7 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
         ne0, ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted, ne_get_rows*ne0*ts_dst_sorted,
         ne_get_rows, 1, 1, sizeof(int32_t), ne_get_rows*sizeof(int32_t), ne_get_rows*sizeof(int32_t),
         nb1, nb2, nb3, stream);
-    return false;
+    return ggml_exl3_bits(src0->type) != 0;
 }
 
 // epilogue for a scaled MUL_MAT/MUL_MAT_ID (weight scale in src[2] dense / src[3] id)
@@ -3119,6 +3183,17 @@ static bool ggml_cuda_graph_check_compability(ggml_cgraph * cgraph) {
                 if (ggml_cuda_graph_debug_enabled()) {
                     GGML_LOG_DEBUG("%s: disabling CUDA graphs due to unsupported node type\n", __func__);
                 }
+            }
+        }
+
+        if (node->op == GGML_OP_FLASH_ATTN_EXT && ggml_kv_engram_is_attn_hook(node->extra)) {
+            if (!ggml_cuda_kv_engram_prepare_attn_graph(ggml_cuda_get_device(), node)) {
+                use_cuda_graph = false;
+            }
+        }
+        if (node->op == GGML_OP_SET_ROWS && ggml_kv_engram_is_write_hook(node->extra)) {
+            if (!ggml_cuda_kv_engram_prepare_write_graph(node)) {
+                use_cuda_graph = false;
             }
         }
 
@@ -4227,6 +4302,21 @@ static bool ggml_backend_cuda_device_supports_op(ggml_backend_dev_t dev, const g
             {
                 struct ggml_tensor * a = op->src[0];
                 struct ggml_tensor * b = op->src[1];
+                if (ggml_exl3_bits(a->type) != 0) {
+                    if (op->op == GGML_OP_MUL_MAT_ID) {
+                        // Full-GPU EXL3 weights run all T >= 0 natively on CUDA (including zero-sync T=1..8 decode);
+                        // host-offloaded EXL3 weights use CUDA op_offload for prefill (T >= 16) and CPU AVX2+FMA3 for decode.
+                        const struct ggml_tensor * ids = op->src[2];
+                        const bool on_device = a->buffer != nullptr && !ggml_backend_buffer_is_host(a->buffer);
+                        return ids != nullptr && ids->type == GGML_TYPE_I32 &&
+                               b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                               a->ne[0] % 16 == 0 && a->ne[1] % 16 == 0 && a->ne[3] == 1 &&
+                               (on_device || b->ne[2] >= 16);
+                    }
+                    return b->type == GGML_TYPE_F32 && op->type == GGML_TYPE_F32 &&
+                           a->ne[0] % 16 == 0 && a->ne[1] % 16 == 0 && a->ne[2] == 1 && a->ne[3] == 1 &&
+                           ggml_is_contiguous(b) && ggml_is_contiguous(op);
+                }
                 if (a->nb[0] != ggml_element_size(a) || b->nb[0] != ggml_element_size(b)) {
                     return false; // TODO this could in principle be implemented though currently there is no use case.
                 }

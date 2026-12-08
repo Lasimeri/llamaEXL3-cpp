@@ -1,0 +1,31 @@
+# omp provider profile for llamaEXL3-cpp (Qwen4-35B-A3B EXL3 4bpw + sliderforthewin v2.2 T=3 + KV-Engram)
+# Loopback only: http://127.0.0.1:8202/v1
+providers:
+  llama-loop:
+    baseUrl: http://127.0.0.1:8202/v1
+    api: openai-completions
+    auth: none
+    models:
+      - id: qwen4-35b-a3b-exl3-4bpw
+        name: Qwen4-35B-A3B EXL3 4bpw + T=3 Loop + BF16 KV-Engrams (Q4_0 KV, 128K GPU-KV)
+        reasoning: true
+        input: [text]
+        # 98304 prompt + 32768 output = 131072 = server -c 131072
+        contextWindow: 131072
+        maxTokens: 32768
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
+        thinking:
+          mode: effort
+          efforts: [low, high, xhigh]
+          requiresEffort: true
+        compat:
+          supportsStore: false
+          supportsDeveloperRole: false
+          supportsMultipleSystemMessages: false
+          supportsStrictMode: false
+          maxTokensField: max_tokens
+          supportsUsageInStreaming: true
+          streamFirstEventTimeoutMs: 3600000
+          streamIdleTimeoutMs: 3600000
+          thinkingFormat: openai
+          supportsReasoningEffort: true

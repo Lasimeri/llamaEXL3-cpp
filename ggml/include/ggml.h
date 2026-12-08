@@ -260,7 +260,23 @@ extern "C" {
         GGML_TYPE_Q1_0    = 41,
         GGML_TYPE_Q2_0    = 42,
         GGML_TYPE_F8_E4M3 = 43,
-        GGML_TYPE_COUNT   = 44,
+        // EXL3 (exllamav3) trellis-coded weights, b bits/weight. Block = one 16x16 tile (256 weights, 32*b bytes).
+        // Native k-tile-major order [K/16][N/16][8*b uint32]. 51..57 = mul1 codebook, 60..66 = mcg codebook (0xCBAC1FED).
+        GGML_TYPE_EXL3_2      = 51,
+        GGML_TYPE_EXL3_3      = 52,
+        GGML_TYPE_EXL3_4      = 53,
+        GGML_TYPE_EXL3_5      = 54,
+        GGML_TYPE_EXL3_6      = 55,
+        GGML_TYPE_EXL3_7      = 56,
+        GGML_TYPE_EXL3_8      = 57,
+        GGML_TYPE_EXL3_MCG_2  = 60,
+        GGML_TYPE_EXL3_MCG_3  = 61,
+        GGML_TYPE_EXL3_MCG_4  = 62,
+        GGML_TYPE_EXL3_MCG_5  = 63,
+        GGML_TYPE_EXL3_MCG_6  = 64,
+        GGML_TYPE_EXL3_MCG_7  = 65,
+        GGML_TYPE_EXL3_MCG_8  = 66,
+        GGML_TYPE_COUNT       = 67,
     };
 
     // [TAG_GGML_PREC]
@@ -608,6 +624,8 @@ extern "C" {
 
     GGML_API bool    ggml_is_quantized(enum ggml_type type);
     GGML_API bool    ggml_needs_scale(enum ggml_type type);
+    GGML_API int     ggml_exl3_bits(enum ggml_type type);
+    GGML_API bool    ggml_exl3_is_mcg(enum ggml_type type);
 
     // TODO: temporary until model loading of ggml examples is refactored
     GGML_API enum ggml_type ggml_ftype_to_ggml_type(enum ggml_ftype ftype);

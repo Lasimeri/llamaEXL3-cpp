@@ -3,6 +3,7 @@
 #include "llama-batch.h"
 #include "llama-graph.h"
 #include "llama-kv-cells.h"
+#include "llama-kv-engram.h"
 #include "llama-memory.h"
 
 #include <unordered_map>
@@ -350,6 +351,9 @@ private:
 
     // model layer id -> KV cache layer id
     std::unordered_map<int32_t, int32_t> map_layer_ids;
+
+    // Optional BF16 5-order residual engram subsystem for repairing Q4 KV quantization error
+    std::unique_ptr<llama_kv_engram> engram;
 
     size_t total_size() const;
 

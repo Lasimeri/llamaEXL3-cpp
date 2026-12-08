@@ -5,6 +5,7 @@
 #include "binary-ops.h"
 #include "simd-gemm.h"
 #include "ggml.h"
+#include "ggml-kv-engram.h"
 #include "unary-ops.h"
 #include "vec.h"
 
@@ -5673,9 +5674,13 @@ static void ggml_compute_forward_set_rows_impl(
                 GGML_ASSERT(i1 >= 0 && i1 < ne1);
 
                 if constexpr (std::is_same_v<src_t, float>) {
-                    from_float(
-                            (const float *) ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03),
-                                            ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3), nc);
+                    const float * src_row = (const float *) ((char *) src0->data +  i*nb01 + i02*nb02 + i03*nb03);
+                    void        * dst_row =                 ((char *)  dst->data + i1*nb1  + i02*nb2  + i03*nb3);
+                    from_float(src_row, dst_row, nc);
+                    if (ggml_kv_engram_is_write_hook(dst->extra)) {
+                        const auto * hook = (const ggml_kv_engram_write_hook *) dst->extra;
+                        hook->on_kv_write(hook->ctx, hook->il, hook->is_v, i1, src_row, dst_row, nc, dst->type);
+                    }
                 } else if constexpr (std::is_same_v<src_t, ggml_fp16_t>) {
                     if (dst->type == GGML_TYPE_F16) {
                         memcpy(
@@ -8967,12 +8972,57 @@ void ggml_compute_forward_top_k(
     }
 }
 
+static inline void ggml_kv_engram_add_bf16_f32_cpu(
+        float          * __restrict__ vec_f32,
+        const uint16_t * __restrict__ pool_bf16,
+        const int32_t  * __restrict__ order_ids,
+        int32_t                       d_total,
+        int32_t                       head_off,
+        int64_t                       D,
+        float                         scale) {
+    if (!pool_bf16 || !order_ids) return;
+    int32_t active[GGML_KV_ENGRAM_N_ORDERS];
+    int n_act = 0;
+    for (int o = 0; o < GGML_KV_ENGRAM_N_ORDERS; ++o) {
+        if (order_ids[o] >= 0) active[n_act++] = order_ids[o];
+    }
+    if (n_act == 0) return;
+
+    int64_t d = 0;
+#if defined(__AVX2__) && defined(__FMA__)
+    const __m256 v_scale = _mm256_set1_ps(scale);
+    for (; d + 8 <= D; d += 8) {
+        __m256 vacc = _mm256_setzero_ps();
+        for (int a = 0; a < n_act; ++a) {
+            const uint16_t * src16 = pool_bf16 + (size_t)active[a] * d_total + head_off + d;
+            const __m128i raw16 = _mm_loadu_si128((const __m128i *)src16);
+            const __m256i raw32 = _mm256_cvtepu16_epi32(raw16);
+            const __m256 vf = _mm256_castsi256_ps(_mm256_slli_epi32(raw32, 16));
+            vacc = _mm256_add_ps(vacc, vf);
+        }
+        const __m256 vcur = _mm256_loadu_ps(vec_f32 + d);
+        _mm256_storeu_ps(vec_f32 + d, _mm256_fmadd_ps(v_scale, vacc, vcur));
+    }
+#endif
+    for (; d < D; ++d) {
+        float acc = 0.0f;
+        for (int a = 0; a < n_act; ++a) {
+            const uint32_t bits = (uint32_t)pool_bf16[(size_t)active[a] * d_total + head_off + d] << 16;
+            float f;
+            memcpy(&f, &bits, sizeof(f));
+            acc += f;
+        }
+        vec_f32[d] += scale * acc;
+    }
+}
+
 static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
         const ggml_compute_params * params,
         ggml_tensor * dst,
         int ir0, int ir1,
         int64_t ic_start, int64_t ic_end,
-        float * partials, int64_t partial_stride) {
+        float * partials, int64_t partial_stride,
+        const ggml_kv_engram_view * engram_view = nullptr) {
 
     const bool write_partials = (partials != nullptr);
     const ggml_tensor * q     = dst->src[0];
@@ -9049,7 +9099,14 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
     ggml_type         const k_vec_dot_type = ggml_get_type_traits_cpu(k->type)->vec_dot_type;
     ggml_from_float_t const q_to_vec_dot   = ggml_get_type_traits_cpu(k_vec_dot_type)->from_float;
     ggml_vec_dot_t    const kq_vec_dot     = ggml_get_type_traits_cpu(k->type)->vec_dot;
+    ggml_to_float_t   const k_to_float     = ggml_get_type_traits(k->type)->to_float;
     ggml_to_float_t   const v_to_float     = ggml_get_type_traits(v->type)->to_float;
+    const bool use_engram_k = (engram_view != nullptr && engram_view->k_bf16_pool != nullptr && k_to_float != nullptr && nek3 == 1);
+    const bool use_engram_v = (engram_view != nullptr && engram_view->v_bf16_pool != nullptr && v_to_float != nullptr && nev3 == 1);
+    thread_local std::vector<float> tl_K32;
+    if (use_engram_k && (int64_t)tl_K32.size() < DK) {
+        tl_K32.resize(DK);
+    }
 
     GGML_ASSERT((                            q_to_vec_dot) && "fattn: unsupported K-type");
     GGML_ASSERT((v->type == GGML_TYPE_F32 || v_to_float  ) && "fattn: unsupported V-type");
@@ -9116,7 +9173,16 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
             float s; // KQ value
 
             const char * k_data = (const char *) k->data + (ik1*nbk1 + ik2*nbk2 + ik3*nbk3);
-            kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            if (use_engram_k && ik1 < engram_view->n_cells) {
+                k_to_float(k_data, tl_K32.data(), DK);
+                ggml_kv_engram_add_bf16_f32_cpu(
+                        tl_K32.data(), engram_view->k_bf16_pool,
+                        engram_view->k_order_ids + (size_t)ik1 * GGML_KV_ENGRAM_N_ORDERS,
+                        engram_view->d_k, (int32_t)(ik2 * DK), DK, engram_view->scale_k);
+                ggml_vec_dot_f32(DK, &s, 0, tl_K32.data(), 0, pq, 0, 1);
+            } else {
+                kq_vec_dot(DK, &s, 0, k_data, 0, Q_q, 0, 1);
+            }
 
             s = s*scale; // scale KQ value
 
@@ -9150,6 +9216,12 @@ static void ggml_compute_forward_flash_attn_ext_f16_one_chunk(
                 ggml_vec_mad_f16_f32(DV, VKQ32, (const ggml_fp16_t *) v_data, vs);
             } else if (v_to_float) {
                 v_to_float(v_data, V32, DV);
+                if (use_engram_v && ik1 < engram_view->n_cells) {
+                    ggml_kv_engram_add_bf16_f32_cpu(
+                            V32, engram_view->v_bf16_pool,
+                            engram_view->v_order_ids + (size_t)ik1 * GGML_KV_ENGRAM_N_ORDERS,
+                            engram_view->d_v, (int32_t)(iv2 * DV), DV, engram_view->scale_v);
+                }
                 ggml_vec_mad_f32(DV, VKQ32, V32, vs);
             } else {
                 // V is F32
@@ -9682,8 +9754,21 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             nchunk = nth;
         }
 
+        static ggml_kv_engram_view s_cpu_engram_view{};
+        static bool                s_cpu_engram_active = false;
+
         if (ith == 0) {
             ggml_threadpool_chunk_set(params->threadpool, nth);
+            s_cpu_engram_active = false;
+            if (ggml_kv_engram_is_attn_hook(dst->extra) && (k->type == GGML_TYPE_Q4_0 || v->type == GGML_TYPE_Q4_0)) {
+                const auto * hook = (const ggml_kv_engram_attn_hook *) dst->extra;
+                if (hook->prefetch_next) {
+                    hook->prefetch_next(hook->ctx, hook->il, (int32_t) nek1);
+                }
+                if (hook->prepare_layer_tile) {
+                    s_cpu_engram_active = hook->prepare_layer_tile(hook->ctx, hook->il, (int32_t) nek1, nullptr, 0, &s_cpu_engram_view);
+                }
+            }
         }
 
         ggml_barrier(params->threadpool);
@@ -9691,7 +9776,7 @@ static void ggml_compute_forward_flash_attn_ext_f16(
         const int64_t dr = (nr + nchunk - 1) / nchunk;
 
         static constexpr int64_t Q_TILE_SZ  = ggml_fa_tile_config::Q;
-        bool use_tiled = !use_ref &&
+        bool use_tiled = !use_ref && !s_cpu_engram_active &&
                                (q->type == GGML_TYPE_F32 &&
                                 kv_is_f32_or_f16 &&
                                 k->type == v->type &&
@@ -9713,10 +9798,23 @@ static void ggml_compute_forward_flash_attn_ext_f16(
             if (use_tiled) {
                 ggml_compute_forward_flash_attn_ext_tiled(params, dst, ir0, ir1);
             } else {
-                ggml_compute_forward_flash_attn_ext_f16_one_chunk(params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0);
+                ggml_compute_forward_flash_attn_ext_f16_one_chunk(
+                    params, dst, ir0, ir1, 0, n_kv_cols, nullptr, 0,
+                    s_cpu_engram_active ? &s_cpu_engram_view : nullptr);
             }
 
             current_chunk = ggml_threadpool_chunk_add(params->threadpool, 1);
+        }
+
+        if (s_cpu_engram_active) {
+            ggml_barrier(params->threadpool);
+            if (ith == 0) {
+                const auto * hook = (const ggml_kv_engram_attn_hook *) dst->extra;
+                if (hook->release_layer_tile) {
+                    hook->release_layer_tile(hook->ctx, &s_cpu_engram_view);
+                }
+                s_cpu_engram_active = false;
+            }
         }
     }
 }

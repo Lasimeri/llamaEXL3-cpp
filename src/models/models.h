@@ -2733,7 +2733,7 @@ struct llama_model_inkling2_loop : public llama_model_inkling2 {
     void post_arch_tensors(llama_model_loader & ml) override;
 
     int n_layer_phys() const override { return n_phys; }
-    int layer_phys(int il) const;
+    int layer_phys(int il) const override;
 
     int      n_phys     = 0;
     uint32_t core_start = 0;
@@ -3138,14 +3138,27 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct qwen4exp_loop_state;
+struct qwen4exp_lora_pair;
+struct qwen4exp_layer_loras;
+struct qwen4exp_workspace_entry;
+struct qwen4exp_cross_pass_mixer;
+struct qwen4exp_depth_attnres_block;
+struct qwen4exp_halofx_stream_mixer;
+
 struct llama_model_qwen4exp : public llama_model_base {
-    llama_model_qwen4exp(const struct llama_model_params & params) : llama_model_base(params) {}
+    llama_model_qwen4exp(const struct llama_model_params & params);
+    ~llama_model_qwen4exp() override;
 
     class llm_graph_input_kpool;
 
     void load_arch_hparams(llama_model_loader & ml) override;
     void load_arch_tensors(llama_model_loader & ml) override;
-    uint32_t graph_nodes_per_tensor() const override { return 32; }
+    void post_arch_tensors(llama_model_loader & ml) override;
+    int  layer_phys(int il) const override;
+    uint32_t graph_nodes_per_tensor() const override { return loop ? 64 : 32; }
+
+    std::unique_ptr<qwen4exp_loop_state> loop;
 
     struct graph : public llm_build_delta_net_base {
         graph(const llm_graph_params & params);
@@ -3176,13 +3189,49 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * inject,
                             int   il);
 
+        ggml_tensor * apply_lora(
+                    ggml_tensor * y,
+                    ggml_tensor * x,
+        const qwen4exp_lora_pair & lp);
+
+        ggml_tensor * build_workspace_entry(
+                    ggml_tensor * anchor,
+                    ggml_tensor * s_prev,
+        const qwen4exp_workspace_entry & we,
+                           bool   delta_rms_match,
+                           bool   s_hat_rms_match);
+
+        ggml_tensor * build_cross_pass_mixer(
+                    ggml_tensor * x,
+                    ggml_tensor * m_prev,
+        const qwen4exp_cross_pass_mixer & mx,
+                           bool   delta_rms_match);
+
+        ggml_tensor * build_depth_attnres_block(
+                    ggml_tensor * ref,
+        const std::vector<ggml_tensor *> & prev_list,
+        const qwen4exp_depth_attnres_block & blk,
+                           bool   is_entry);
+
+        ggml_tensor * build_halofx_stream_mixer(
+                    ggml_tensor * source,
+                    ggml_tensor * ref_rms,
+        const qwen4exp_halofx_stream_mixer & mx);
+
+        ggml_tensor * build_loop_cd(
+                    ggml_tensor * m_prev,
+                    ggml_tensor * m_ref,
+                          float   omega,
+                           bool   rms_match);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
           llm_graph_input_kpool * inp_kpool,
                     ggml_tensor * cur,
                     ggml_tensor * inp_pos,
-                            int   il);
+                            int   il,
+        const qwen4exp_layer_loras * loras = nullptr);
 
         // dense self-attention over the cells the QSA mask keeps
         ggml_tensor * build_attn_qsa(
@@ -3209,11 +3258,13 @@ struct llama_model_qwen4exp : public llama_model_base {
         ggml_tensor * build_layer_attn_linear(
              llm_graph_input_rs * inp,
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+        const qwen4exp_layer_loras * loras = nullptr);
 
         ggml_tensor * build_layer_ffn(
                     ggml_tensor * cur,
-                            int   il);
+                            int   il,
+        const qwen4exp_layer_loras * loras = nullptr);
 
         ggml_tensor * build_norm_gated(
                     ggml_tensor * input,

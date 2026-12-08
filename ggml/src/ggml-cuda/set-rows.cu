@@ -1,4 +1,8 @@
 #include "set-rows.cuh"
+#include "ggml-kv-engram.h"
+#include <mutex>
+#include <unordered_map>
+#include <vector>
 #include "cpy-utils.cuh"
 
 typedef void (*set_rows_kernel_t)(const char * src, char * dst);
@@ -392,6 +396,175 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
     }
 }
 
+namespace {
+
+struct engram_write_host_reg {
+    void * dev_base = nullptr;
+    size_t bytes    = 0;
+};
+
+static std::mutex g_engram_write_mtx;
+static std::unordered_map<const void *, engram_write_host_reg> g_engram_write_regs;
+
+static void engram_write_unregister_host(const void * host_base) {
+    if (!host_base) return;
+    std::lock_guard<std::mutex> lk(g_engram_write_mtx);
+    auto it = g_engram_write_regs.find(host_base);
+    if (it != g_engram_write_regs.end()) {
+        cudaHostUnregister(const_cast<void *>(host_base));
+        cudaGetLastError();
+        g_engram_write_regs.erase(it);
+    }
+}
+
+static ggml_kv_engram_decode_write_slot * engram_write_get_dev_slot(ggml_kv_engram_write_hook * hook, bool allow_register) {
+    if (!hook || !hook->decode_slot || !hook->decode_slots_base || hook->decode_slots_bytes == 0) {
+        return nullptr;
+    }
+    std::lock_guard<std::mutex> lk(g_engram_write_mtx);
+    auto it = g_engram_write_regs.find(hook->decode_slots_base);
+    void * dev_base = nullptr;
+    if (it != g_engram_write_regs.end()) {
+        dev_base = it->second.dev_base;
+    } else {
+        if (!allow_register) return nullptr;
+        cudaError_t err = cudaHostRegister(hook->decode_slots_base, hook->decode_slots_bytes, cudaHostRegisterMapped);
+        if (err == cudaErrorHostMemoryAlreadyRegistered) {
+            cudaGetLastError();
+        } else if (err != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        if (cudaHostGetDevicePointer(&dev_base, hook->decode_slots_base, 0) != cudaSuccess || !dev_base) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        g_engram_write_regs.emplace(hook->decode_slots_base, engram_write_host_reg{ dev_base, hook->decode_slots_bytes });
+        hook->unregister_host = &engram_write_unregister_host;
+    }
+    const ptrdiff_t byte_off = (const char *)hook->decode_slot - (const char *)hook->decode_slots_base;
+    return (ggml_kv_engram_decode_write_slot *)((char *)dev_base + byte_off);
+}
+
+// 1-block zero-sync decode write-back kernel (100% CUDA-graph-capturable, 0 host stalls!)
+static __global__ void __launch_bounds__(128)
+k_engram_stage_write_1row(
+        const float * __restrict__ src0_d,
+        const void  * __restrict__ src1_d,
+        bool                       is_i64,
+        const char  * __restrict__ dst_d,
+        size_t                     dst_nb1,
+        int32_t                    nc,
+        uint32_t                   q_row_bytes,
+        int32_t                    il,
+        int32_t                    is_v,
+        int32_t                    dst_type,
+        ggml_kv_engram_decode_write_slot * __restrict__ d_slot) {
+    const int64_t cell = is_i64 ? ((const int64_t *)src1_d)[0] : (int64_t)((const int32_t *)src1_d)[0];
+    const uint8_t * q_src = (const uint8_t *)(dst_d + (size_t)cell * dst_nb1);
+    for (int i = threadIdx.x; i < nc; i += blockDim.x) {
+        d_slot->src_f32[i] = src0_d[i];
+    }
+    for (uint32_t i = (uint32_t)threadIdx.x; i < q_row_bytes; i += (uint32_t)blockDim.x) {
+        d_slot->q_row[i] = q_src[i];
+    }
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        d_slot->cell_idx    = cell;
+        d_slot->il          = il;
+        d_slot->is_v        = is_v;
+        d_slot->nc          = nc;
+        d_slot->dst_type    = dst_type;
+        d_slot->q_row_bytes = q_row_bytes;
+        __threadfence_system();
+        d_slot->pending     = 1u;
+    }
+}
+
+// Batched prefill gather kernel: gathers all nr quantized KV rows into contiguous device scratch
+// (replaces nr synchronous per-row cudaMemcpy calls with 1 batched async pinned D2H copy!)
+static __global__ void __launch_bounds__(128)
+k_engram_gather_qrows(
+        const char * __restrict__ dst_d,
+        size_t                    dst_nb1,
+        const void * __restrict__ src1_d,
+        bool                      is_i64,
+        uint8_t    * __restrict__ out_qrows,
+        uint32_t                  q_row_bytes,
+        int64_t                   nr) {
+    const int64_t r = (int64_t)blockIdx.x;
+    if (r >= nr) return;
+    const int64_t cell = is_i64 ? ((const int64_t *)src1_d)[r] : (int64_t)((const int32_t *)src1_d)[r];
+    const uint8_t * src = (const uint8_t *)(dst_d + (size_t)cell * dst_nb1);
+    uint8_t       * dst = out_qrows + (size_t)r * q_row_bytes;
+    for (uint32_t i = (uint32_t)threadIdx.x; i < q_row_bytes; i += (uint32_t)blockDim.x) {
+        dst[i] = src[i];
+    }
+}
+
+struct engram_prefill_bufs {
+    float   * h_src   = nullptr; size_t cap_src   = 0;
+    int64_t * h_idx   = nullptr; size_t cap_idx   = 0;
+    uint8_t * h_qrows = nullptr; size_t cap_qrows = 0;
+    uint8_t * d_qrows = nullptr; size_t cap_dq    = 0;
+
+    bool ensure(size_t need_src, size_t need_idx, size_t need_q) {
+        if (need_src > cap_src) {
+            if (h_src) cudaFreeHost(h_src);
+            if (cudaHostAlloc((void **)&h_src, need_src, cudaHostAllocDefault) != cudaSuccess) { h_src = nullptr; cap_src = 0; return false; }
+            cap_src = need_src;
+        }
+        if (need_idx > cap_idx) {
+            if (h_idx) cudaFreeHost(h_idx);
+            if (cudaHostAlloc((void **)&h_idx, need_idx, cudaHostAllocDefault) != cudaSuccess) { h_idx = nullptr; cap_idx = 0; return false; }
+            cap_idx = need_idx;
+        }
+        if (need_q > cap_qrows) {
+            if (h_qrows) cudaFreeHost(h_qrows);
+            if (cudaHostAlloc((void **)&h_qrows, need_q, cudaHostAllocDefault) != cudaSuccess) { h_qrows = nullptr; cap_qrows = 0; return false; }
+            cap_qrows = need_q;
+        }
+        if (need_q > cap_dq) {
+            if (d_qrows) cudaFree(d_qrows);
+            if (cudaMalloc((void **)&d_qrows, need_q) != cudaSuccess) { d_qrows = nullptr; cap_dq = 0; return false; }
+            cap_dq = need_q;
+        }
+        return true;
+    }
+
+    ~engram_prefill_bufs() {
+        if (h_src)   cudaFreeHost(h_src);
+        if (h_idx)   cudaFreeHost(h_idx);
+        if (h_qrows) cudaFreeHost(h_qrows);
+        if (d_qrows) cudaFree(d_qrows);
+    }
+};
+
+static std::mutex g_prefill_mtx;
+static engram_prefill_bufs g_prefill[GGML_CUDA_MAX_DEVICES];
+
+} // namespace
+
+bool ggml_cuda_kv_engram_prepare_write_graph(ggml_tensor * dst) {
+    if (!ggml_kv_engram_is_write_hook(dst->extra)) return true;
+    const ggml_tensor * src0 = dst->src[0];
+    if (!src0 || src0->type != GGML_TYPE_F32 ||
+        (dst->type != GGML_TYPE_Q4_0 && dst->type != GGML_TYPE_Q4_1)) {
+        return true;
+    }
+    const int64_t nc = src0->ne[0];
+    const int64_t nr = src0->ne[1];
+    if (nr != 1 || src0->ne[2] != 1 || src0->ne[3] != 1) {
+        return false; // Prefill (nr > 1) uses batched pinned gather outside CUDA graphs
+    }
+    const size_t q_row_bytes = ggml_row_size(dst->type, nc);
+    if (nc <= 0 || nc > GGML_KV_ENGRAM_MAX_DECODE_D || q_row_bytes > GGML_KV_ENGRAM_MAX_DECODE_QB) {
+        return false;
+    }
+    auto * hook = (ggml_kv_engram_write_hook *)dst->extra;
+    return engram_write_get_dev_slot(hook, /*allow_register=*/true) != nullptr;
+}
+
 void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     const ggml_tensor * src0 = dst->src[0];
     const ggml_tensor * src1 = dst->src[1];
@@ -419,5 +592,61 @@ void ggml_cuda_op_set_rows(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
         }
     } else {
         GGML_ABORT("unsupported type %s", ggml_type_name(src0->type));
+    }
+
+    // VRAM-KV pre-quantization residual extraction hook
+    if (ggml_kv_engram_is_write_hook(dst->extra) &&
+        src0->type == GGML_TYPE_F32 &&
+        (dst->type == GGML_TYPE_Q4_0 || dst->type == GGML_TYPE_Q4_1)) {
+        auto * hook = (ggml_kv_engram_write_hook *)dst->extra;
+        const int64_t nc = src0->ne[0];
+        const int64_t nr = src0->ne[1];
+        if (nr > 0 && nc > 0 && src0->ne[2] == 1 && src0->ne[3] == 1) {
+            cudaStream_t stream = ctx.stream();
+            const size_t q_row_bytes = ggml_row_size(dst->type, nc);
+            const bool is_i64 = (src1->type == GGML_TYPE_I64);
+
+            // FAST ZERO-SYNC DECODE PATH (nr == 1): 1-block GPU kernel writes directly to mapped pinned slot!
+            // 0 cudaStreamSynchronize, 0 blocking host stalls, 100% CUDA-graph-capturable!
+            if (nr == 1 && nc <= GGML_KV_ENGRAM_MAX_DECODE_D && q_row_bytes <= GGML_KV_ENGRAM_MAX_DECODE_QB) {
+                cudaStreamCaptureStatus cap_status = cudaStreamCaptureStatusNone;
+                const bool capturing = (cudaStreamIsCapturing(stream, &cap_status) == cudaSuccess && cap_status != cudaStreamCaptureStatusNone);
+                auto * d_slot = engram_write_get_dev_slot(hook, /*allow_register=*/!capturing);
+                if (d_slot != nullptr) {
+                    k_engram_stage_write_1row<<<1, 128, 0, stream>>>(
+                        (const float *)src0->data, src1->data, is_i64,
+                        (const char *)dst->data, dst->nb[1],
+                        (int32_t)nc, (uint32_t)q_row_bytes,
+                        hook->il, hook->is_v, (int32_t)dst->type, d_slot);
+                    return;
+                }
+            }
+
+            // BATCHED PINNED PREFILL PATH (nr > 1): 1 GPU gather kernel + 3 async pinned copies + 1 sync!
+            std::lock_guard<std::mutex> plk(g_prefill_mtx);
+            auto & pb = g_prefill[ctx.device];
+            const size_t need_src = (size_t)nr * (size_t)nc * sizeof(float);
+            const size_t need_idx = (size_t)nr * (is_i64 ? sizeof(int64_t) : sizeof(int32_t));
+            const size_t need_q   = (size_t)nr * q_row_bytes;
+            if (pb.ensure(need_src, need_idx, need_q)) {
+                k_engram_gather_qrows<<<(uint32_t)nr, 128, 0, stream>>>(
+                    (const char *)dst->data, dst->nb[1], src1->data, is_i64,
+                    pb.d_qrows, (uint32_t)q_row_bytes, nr);
+                CUDA_CHECK(cudaMemcpy2DAsync(pb.h_src, (size_t)nc * sizeof(float),
+                                             src0->data, src0->nb[1],
+                                             (size_t)nc * sizeof(float), (size_t)nr,
+                                             cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(pb.h_idx, src1->data, need_idx, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaMemcpyAsync(pb.h_qrows, pb.d_qrows, need_q, cudaMemcpyDeviceToHost, stream));
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                const int32_t * idx32 = (const int32_t *)pb.h_idx;
+                for (int64_t i = 0; i < nr; ++i) {
+                    const int64_t cell = is_i64 ? pb.h_idx[i] : (int64_t)idx32[i];
+                    hook->on_kv_write(hook->ctx, hook->il, hook->is_v, cell,
+                                      pb.h_src + (size_t)i * nc,
+                                      pb.h_qrows + (size_t)i * q_row_bytes, nc, dst->type);
+                }
+            }
+        }
     }
 }
