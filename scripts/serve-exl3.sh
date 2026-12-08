@@ -30,23 +30,36 @@ if [ -z "${LLAMA_LOOP_ADAPTER+x}" ]; then
         sliderforthewin|slider|v2.2)
             export LLAMA_LOOP_ADAPTER="$ADAPTER_DIR/sliderforthewin-Looped-Qwen4-35B-A3B-v2.2/ckpt_best_alesha_v3.safetensors"
             export LLAMA_LOOP_PASSES="${LLAMA_LOOP_PASSES:-3}"
+            export LLAMA_LOOP_CD_MODE="${LLAMA_LOOP_CD_MODE:-hidden}"
+            export LLAMA_LOOP_CD_OMEGA="${LLAMA_LOOP_CD_OMEGA:-0.15}"
+            export LLAMA_LOOP_CD_REF="${LLAMA_LOOP_CD_REF:-first}"
+            export LLAMA_LOOP_CD_RMS_MATCH="${LLAMA_LOOP_CD_RMS_MATCH:-1}"
+            export LLAMA_LOOP_CD_RMS_MODE="${LLAMA_LOOP_CD_RMS_MODE:-per_stream}"
             ;;
         0xbakeer|bakeer|loop4hc|v3.0)
             export LLAMA_LOOP_ADAPTER="$ADAPTER_DIR/0xBakeer-Loop4-HC-v3.0/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors"
             export LLAMA_LOOP_PASSES="${LLAMA_LOOP_PASSES:-3}"
+            export LLAMA_LOOP_CD_MODE="${LLAMA_LOOP_CD_MODE:-hidden}"
+            export LLAMA_LOOP_CD_OMEGA="${LLAMA_LOOP_CD_OMEGA:-0.15}"
+            export LLAMA_LOOP_CD_REF="${LLAMA_LOOP_CD_REF:-first}"
+            export LLAMA_LOOP_CD_RMS_MATCH="${LLAMA_LOOP_CD_RMS_MATCH:-1}"
+            export LLAMA_LOOP_CD_RMS_MODE="${LLAMA_LOOP_CD_RMS_MODE:-per_stream}"
             ;;
         halofx|halo)
             export LLAMA_LOOP_ADAPTER="$ADAPTER_DIR/halofx-Qwen4-Looping/adapter.safetensors"
             export LLAMA_LOOP_PASSES="${LLAMA_LOOP_PASSES:-2}"
+            export LLAMA_LOOP_CD_OMEGA="${LLAMA_LOOP_CD_OMEGA:-0.0}"
             ;;
         xupremix|legacy)
             export LLAMA_LOOP_ADAPTER="$ADAPTER_DIR/xupremix-Looped-Qwen4-35B-A3B/ckpt_final.safetensors"
             export LLAMA_LOOP_PASSES="${LLAMA_LOOP_PASSES:-3}"
             export LLAMA_LOOP_CODA_START="${LLAMA_LOOP_CODA_START:-32}"
+            export LLAMA_LOOP_CD_OMEGA="${LLAMA_LOOP_CD_OMEGA:-0.0}"
             ;;
         stock|none|off)
             export LLAMA_LOOP_ADAPTER=""
             export LLAMA_LOOP_PASSES="1"
+            export LLAMA_LOOP_CD_OMEGA="0.0"
             ;;
         *)
             echo "Unknown LLAMA_LOOP_PROFILE='$PROFILE' (use: sliderforthewin | 0xbakeer | halofx | xupremix | stock)" >&2

@@ -737,7 +737,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_cd(
         ggml_tensor * m_prev,
         ggml_tensor * m_ref,
         float         omega,
-        bool          rms_match) {
+        bool          rms_match,
+        bool          per_stream) {
     if (omega == 0.0f) {
         return m_prev;
     }
@@ -746,12 +747,24 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_cd(
     if (!rms_match) {
         return h_cd;
     }
-    // Match per-stream RMS of h_cd to m_prev
-    ggml_tensor * ref_ms  = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, m_prev)), 1.0f / (float) n_embd);
-    ggml_tensor * src_ms  = ggml_scale(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_cd)),   1.0f / (float) n_embd);
-    ggml_tensor * ref_rms = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ref_ms, 1.0f, eps));
-    ggml_tensor * src_rms = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, src_ms, 1.0f, eps));
-    return ggml_mul(ctx0, h_cd, ggml_div(ctx0, ref_rms, src_rms));
+    // Scale-folded RMS match: sqrt(sum(m^2) + N*eps) / sqrt(sum(h^2) + N*eps) == rms(m) / rms(h)
+    // Eliminates 2 redundant ggml_scale(..., 1/N) launches while preserving bit-exact FP32 ratio.
+    if (per_stream) {
+        const float n_eps   = eps * (float) n_embd;
+        ggml_tensor * ref_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, m_prev)), 1.0f, n_eps));
+        ggml_tensor * src_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_cd)),   1.0f, n_eps));
+        return ggml_mul(ctx0, h_cd, ggml_div(ctx0, ref_r, src_r));
+    }
+    const int64_t hc     = m_prev->ne[1];
+    const int64_t nt     = m_prev->ne[2];
+    const int64_t hc_dim = n_embd * hc;
+    const float   n_eps  = eps * (float) hc_dim;
+    ggml_tensor * m_flat = ggml_reshape_2d(ctx0, m_prev, hc_dim, nt);
+    ggml_tensor * h_flat = ggml_reshape_2d(ctx0, h_cd,   hc_dim, nt);
+    ggml_tensor * ref_r  = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, m_flat)), 1.0f, n_eps));
+    ggml_tensor * src_r  = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_flat)), 1.0f, n_eps));
+    ggml_tensor * out_f  = ggml_mul(ctx0, h_flat, ggml_div(ctx0, ref_r, src_r));
+    return ggml_reshape_3d(ctx0, out_f, n_embd, hc, nt);
 }
 
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
@@ -860,6 +873,7 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     };
 
     const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
+    ggml_tensor * loop_cd_logits_ref = nullptr;
     if (!qm.loop) {
         for (int il = 0; il < n_layer; ++il) {
             run_layer(il, nullptr, il == n_layer - 1);
@@ -960,7 +974,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
 
         if (T >= 2 && cfg.loop_cd_omega != 0.0f) {
             ggml_tensor * cd_ref = (cfg.loop_cd_ref == "first") ? s_0 : m_penult;
-            res_hc = build_loop_cd(m_prev, cd_ref, cfg.loop_cd_omega, cfg.loop_cd_rms_match);
+            if (cfg.loop_cd_mode == "logits") {
+                loop_cd_logits_ref = cd_ref;
+            } else {
+                const bool per_stream = (cfg.loop_cd_rms_mode != "global");
+                res_hc = build_loop_cd(m_prev, cd_ref, cfg.loop_cd_omega, cfg.loop_cd_rms_match, per_stream);
+            }
         }
 
         // 4. Coda [core_end .. n_phys) with coda LoRAs on [coda_start .. coda_start + coda_lora_layers)
@@ -993,6 +1012,19 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     res->t_embd = cur;
 
     cur = build_lora_mm(model.output, cur);
+    if (loop_cd_logits_ref != nullptr && qm.loop && qm.loop->cfg.loop_cd_omega != 0.0f) {
+        ggml_tensor * ref_hc = loop_cd_logits_ref;
+        if (crop_after_nextn(inp_out_ids)) {
+            ref_hc = ggml_reshape_2d(ctx0, ref_hc, n_embd*hc, ref_hc->ne[2]);
+            ref_hc = ggml_get_rows(ctx0, ref_hc, inp_out_ids);
+            ref_hc = ggml_reshape_3d(ctx0, ref_hc, n_embd, hc, ref_hc->ne[1]);
+        }
+        hc_mix ref_mix = build_hc_mix(ref_hc,
+                model.hc_head_norm, model.hc_head_down, model.hc_head_up,
+                nullptr, nullptr, -1);
+        ggml_tensor * ref_logits = build_lora_mm(model.output, ref_mix.cur);
+        cur = ggml_add(ctx0, cur, ggml_scale(ctx0, ggml_sub(ctx0, cur, ref_logits), qm.loop->cfg.loop_cd_omega));
+    }
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }

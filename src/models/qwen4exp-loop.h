@@ -41,7 +41,9 @@ struct qwen4exp_loop_config {
     float halofx_strength       = -1.0f; // <0 = use checkpoint exit_logit (or 1.0 if absent)
     std::string mode            = "gated_workspace"; // gated_workspace | depth_attnres | halofx | anchor_reset | residual_refine
     std::string s_hat_mode      = "mul_ref_rms";     // mul_ref_rms | rms_match
+    std::string loop_cd_mode    = "hidden";          // hidden | logits
     std::string loop_cd_ref     = "prev";            // prev | first
+    std::string loop_cd_rms_mode = "per_stream";     // per_stream | global
 
     int n_core() const { return core_end - core_start; }
     int effective_coda_start() const { return coda_start >= 0 ? coda_start : core_end; }
@@ -329,9 +331,11 @@ struct qwen4exp_loop_state {
             if (json_find_key(js, "lora_alpha", p))       cfg.lora_alpha       = (float) parse_json_num(js, p);
             if (json_find_key(js, "loop_cd_omega", p))    cfg.loop_cd_omega    = (float) parse_json_num(js, p);
             if (json_find_key(js, "num_passes", p))       json_default_passes  = (int) parse_json_num(js, p);
-            if (json_find_key(js, "mode", p) && js[p] == '"')        cfg.mode        = parse_json_str(js, p);
-            if (json_find_key(js, "s_hat_mode", p) && js[p] == '"')  cfg.s_hat_mode  = parse_json_str(js, p);
-            if (json_find_key(js, "loop_cd_ref", p) && js[p] == '"') cfg.loop_cd_ref = parse_json_str(js, p);
+            if (json_find_key(js, "mode", p) && js[p] == '"')             cfg.mode             = parse_json_str(js, p);
+            if (json_find_key(js, "s_hat_mode", p) && js[p] == '"')       cfg.s_hat_mode       = parse_json_str(js, p);
+            if (json_find_key(js, "loop_cd_mode", p) && js[p] == '"')     cfg.loop_cd_mode     = parse_json_str(js, p);
+            if (json_find_key(js, "loop_cd_ref", p) && js[p] == '"')      cfg.loop_cd_ref      = parse_json_str(js, p);
+            if (json_find_key(js, "loop_cd_rms_mode", p) && js[p] == '"') cfg.loop_cd_rms_mode = parse_json_str(js, p);
             if (json_find_key(js, "coda_lora_rank", p) && (int) parse_json_num(js, p) == 0) {
                 cfg.coda_lora_layers = 0;
             }
@@ -415,6 +419,26 @@ struct qwen4exp_loop_state {
         if (const char * env_w = std::getenv("LLAMA_LOOP_CD_OMEGA")) {
             if (env_w[0] != '\0') {
                 cfg.loop_cd_omega = std::strtof(env_w, nullptr);
+            }
+        }
+        if (const char * env_m = std::getenv("LLAMA_LOOP_CD_MODE")) {
+            if (env_m[0] != '\0') {
+                cfg.loop_cd_mode = env_m;
+            }
+        }
+        if (const char * env_r = std::getenv("LLAMA_LOOP_CD_REF")) {
+            if (env_r[0] != '\0') {
+                cfg.loop_cd_ref = env_r;
+            }
+        }
+        if (const char * env_rm = std::getenv("LLAMA_LOOP_CD_RMS_MATCH")) {
+            if (env_rm[0] != '\0') {
+                cfg.loop_cd_rms_match = (std::atoi(env_rm) != 0);
+            }
+        }
+        if (const char * env_rmode = std::getenv("LLAMA_LOOP_CD_RMS_MODE")) {
+            if (env_rmode[0] != '\0') {
+                cfg.loop_cd_rms_mode = env_rmode;
             }
         }
         if (const char * env_cs = std::getenv("LLAMA_LOOP_CODA_START")) {
@@ -1036,11 +1060,12 @@ struct qwen4exp_loop_state {
         }
 
         std::fprintf(stderr,
-                "qwen4exp-loop: loaded '%s' (mode=%s, T=%d, core=[%d..%d), coda=[%d..%d), mixers=%d, vhead_tile=%d, delta_rms=%d, s_hat=%s, cd_ref=%s, alpha=%.1f, omega=%.3f, halofx_gate=%.4f, %zu tensors, %.2f MiB across %zu buffer(s))\n",
+                "qwen4exp-loop: loaded '%s' (mode=%s, T=%d, core=[%d..%d), coda=[%d..%d), mixers=%d, vhead_tile=%d, delta_rms=%d, s_hat=%s, cd_mode=%s, cd_ref=%s, cd_rms=%s(%d), alpha=%.1f, omega=%.3f, halofx_gate=%.4f, %zu tensors, %.2f MiB across %zu buffer(s))\n",
                 cfg.ckpt_path.c_str(), cfg.mode.c_str(), cfg.num_passes,
                 cfg.core_start, cfg.core_end, coda_start, coda_start + cfg.coda_lora_layers,
                 n_mixers_loaded, cfg.vhead_tile ? 1 : 0, cfg.delta_rms_match ? 1 : 0,
-                cfg.s_hat_mode.c_str(), cfg.loop_cd_ref.c_str(),
+                cfg.s_hat_mode.c_str(), cfg.loop_cd_mode.c_str(), cfg.loop_cd_ref.c_str(),
+                cfg.loop_cd_rms_mode.c_str(), cfg.loop_cd_rms_match ? 1 : 0,
                 cfg.lora_alpha, cfg.loop_cd_omega, halofx_exit_gate, total_tensors,
                 (double) total_bytes / (1024.0 * 1024.0), by_buft.size());
     }

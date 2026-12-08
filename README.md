@@ -13,13 +13,16 @@ Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](READM
    - Companion zero-dependency Rust converter in [`tools/exl3-gguf-rs/`](tools/exl3-gguf-rs/) for packing EXL3 checkpoints into `.EXL3GGUF`.
    - Codec specification and source audit in [`docs/exl3/EXL3-CODEC-CONTRACT.md`](docs/exl3/EXL3-CODEC-CONTRACT.md) and [`docs/exl3/EXL3-SOURCE-AUDIT.md`](docs/exl3/EXL3-SOURCE-AUDIT.md).
 
-2. **Native Multi-Adapter Qwen4 Loop Engine (`src/models/qwen4exp-loop.h`, `qwen4exp.cpp`)**
+2. **Native Multi-Adapter Qwen4 Loop Engine + LoopCD (`src/models/qwen4exp-loop.h`, `qwen4exp.cpp`)**
    - Supports zero-LoRA and LoRA recurrent looping adapters directly in `llama-server` / `llama-cli` with zero Python runtime dependency:
      - **`sliderforthewin` v2.2** (`ckpt_best_alesha_v3.safetensors`, `T=3`, `s_hat=rms_match`, `loop_cd_ref=first`, `45.00 MiB`, recommended default)
      - **`0xBakeer` Loop4-HC v3.0** (`loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors`, `T=3`, `Depth-AttnRes`, `GroupedOnePlusRMSNorm`, `65.01 MiB`)
      - **`halofx` Qwen4-Looping** (`adapter.safetensors`, `T=2`, `L16..23`, `exit_gate=0.2744`, `3.00 MiB`)
      - **`xupremix` legacy SFT LoRA** (`ckpt_final.safetensors`, `T=3`, `coda_start=32`)
      - **`stock`** (`T=1`, frozen base model)
+   - **Native LoopCD (Loop-wise Contrastive Decoding, `arXiv:2610.02185`)**:
+     - **`LoopCD-Hidden` (default at `T=3`)**: Extrapolates the final core state $m_{T-1}$ against reference pass $m_{\text{ref}}$ (`first` = $s_0$ or `prev` = $m_{T-2}$) via $h_{\text{cd}} = m_{T-1} + \omega (m_{T-1} - m_{\text{ref}})$ with scale-folded `per_stream` or `global` RMS matching (`eps=1e-6`), zero extra output passes and zero extra KV cache (`omega=0.15`, `cd_ref=first`, `cd_rms_mode=per_stream`).
+     - **`LoopCD-Logits` (optional, `LLAMA_LOOP_CD_MODE=logits`)**: Projects the output-cropped reference pass through `hc_head_mix + lm_head` and applies $z_{\text{cd}} = z_{\text{final}} + \omega (z_{\text{final}} - z_{\text{ref}})$ directly in vocabulary logit space.
 
 3. **5-Order BF16 KV-Cache Engram Repair (`src/llama-kv-engram.cpp`, `ggml-cuda/fattn-engram.cu`, `set-rows.cu`)**
    - Compensates for `Q4_0` KV-cache quantization (`-ctk q4_0 -ctv q4_0`) using 5-order BF16 residual engrams (Unigram, Bigram, Trigram, Quadgram, Infini-gram) governed by the dynamic parameter controller:
@@ -157,6 +160,11 @@ Switch loop adapters cleanly on the configured port without affecting other `lla
 | `LLAMA_LOOP_PROFILE` | `sliderforthewin` | Adapter preset: `sliderforthewin`, `0xbakeer`, `halofx`, `xupremix`, `stock` |
 | `LLAMA_LOOP_ADAPTER` | (profile-selected) | Explicit path to loop `.safetensors` file (overrides `LLAMA_LOOP_PROFILE`) |
 | `LLAMA_LOOP_PASSES` | `3` (`2` for `halofx`) | Recurrent loop pass count `T` |
+| `LLAMA_LOOP_CD_MODE` | `hidden` | LoopCD variant: `hidden` (zero-overhead hidden contrast) or `logits` (vocabulary logit contrast) |
+| `LLAMA_LOOP_CD_OMEGA` | `0.15` (`0.0` for `stock`) | LoopCD guidance strength $\omega$ (`0.0` disables LoopCD) |
+| `LLAMA_LOOP_CD_REF` | `first` | Reference pass for LoopCD: `first` ($s_0$, optimal for `T=3`) or `prev` ($m_{T-2}$) |
+| `LLAMA_LOOP_CD_RMS_MATCH` | `1` | Preserve RMS norm of $m_{T-1}$ after `LoopCD-Hidden` extrapolation (`1` on, `0` off) |
+| `LLAMA_LOOP_CD_RMS_MODE` | `per_stream` | RMS normalization scope: `per_stream` (per HC stream, required for Qwen4 v2.2) or `global` |
 | `LLAMA_KV_ENGRAM` | `1` | Enable (`1`) or disable (`0`, benchmarking only) 5-order BF16 KV-cache engram repair |
 | `LLAMA_KV_ENGRAM_VRAM_MB` | `384` | Tier-1 GDDR6X hot-engram mirror budget in MiB (`393,216` slots at `384 MiB`) |
 | `LLAMA_KV_ENGRAM_RAM_MB` | `4096` | Tier-2 pinned host RAM hot-cache budget in MiB (`4,194,304` slots, zero evictions to `~100K+` ctx) |

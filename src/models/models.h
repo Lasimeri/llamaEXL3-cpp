@@ -3222,7 +3222,8 @@ struct llama_model_qwen4exp : public llama_model_base {
                     ggml_tensor * m_prev,
                     ggml_tensor * m_ref,
                           float   omega,
-                           bool   rms_match);
+                           bool   rms_match,
+                           bool   per_stream);
 
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
