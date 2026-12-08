@@ -34,6 +34,15 @@ if [ -z "${LLAMA_LOOP_ADAPTER+x}" ]; then
             export LLAMA_LOOP_CD_REF="${LLAMA_LOOP_CD_REF:-first}"
             export LLAMA_LOOP_CD_RMS_MATCH="${LLAMA_LOOP_CD_RMS_MATCH:-1}"
             export LLAMA_LOOP_CD_RMS_MODE="${LLAMA_LOOP_CD_RMS_MODE:-per_stream}"
+            export LLAMA_LOOP_PLE="${LLAMA_LOOP_PLE:-1}"
+            export LLAMA_LOOP_PLE_MODE="${LLAMA_LOOP_PLE_MODE:-adaptive_gate}"
+            export LLAMA_LOOP_PLE_BETA="${LLAMA_LOOP_PLE_BETA:-0.10}"
+            export LLAMA_LOOP_PLE_DECAY="${LLAMA_LOOP_PLE_DECAY:-0.75}"
+            export LLAMA_LOOP_PLE_ALPHA="${LLAMA_LOOP_PLE_ALPHA:-0.0}"
+            export LLAMA_LOOP_PLE_MAX_DRIFT="${LLAMA_LOOP_PLE_MAX_DRIFT:-0.10}"
+            export LLAMA_LOOP_CD_ADAPTIVE="${LLAMA_LOOP_CD_ADAPTIVE:-1}"
+            export LLAMA_LOOP_CD_PLE_LAMBDA="${LLAMA_LOOP_CD_PLE_LAMBDA:-0.25}"
+            export LLAMA_LOOP_CD_MAX_DRIFT="${LLAMA_LOOP_CD_MAX_DRIFT:-0.15}"
             ;;
         0xbakeer|bakeer|loop4hc|v3.0)
             export LLAMA_LOOP_ADAPTER="$ADAPTER_DIR/0xBakeer-Loop4-HC-v3.0/loop4hc_v30_qwen4_35b_zero_lora_bf16.safetensors"
@@ -71,12 +80,13 @@ else
 fi
 
 # Always-on 5-order BF16 KV-cache engram repair:
-#   Tier-1 GDDR6X hot mirror (384 MiB VRAM) + Tier-2 RAM (4096 MiB) + Tier-3 NVMe (8192 MiB)
+#   Default 2x 128K VRAM-KV preset uses Tier-2 RAM (8192 MiB) + Tier-3 NVMe (8192 MiB), VRAM_MB=0
+#   Set LLAMA_KV_ENGRAM_VRAM_MB=384 for single-slot 96K/128K full-VRAM Tier-1 GDDR6X mirror.
 export LLAMA_KV_ENGRAM="${LLAMA_KV_ENGRAM:-1}"
 export LLAMA_KV_ENGRAM_PATH="${LLAMA_KV_ENGRAM_PATH:-$REPO_ROOT/kv-engram.bf16}"
-export LLAMA_KV_ENGRAM_RAM_MB="${LLAMA_KV_ENGRAM_RAM_MB:-4096}"
+export LLAMA_KV_ENGRAM_RAM_MB="${LLAMA_KV_ENGRAM_RAM_MB:-8192}"
 export LLAMA_KV_ENGRAM_NVME_MB="${LLAMA_KV_ENGRAM_NVME_MB:-8192}"
-export LLAMA_KV_ENGRAM_VRAM_MB="${LLAMA_KV_ENGRAM_VRAM_MB:-384}"
+export LLAMA_KV_ENGRAM_VRAM_MB="${LLAMA_KV_ENGRAM_VRAM_MB:-0}"
 export LLAMA_KV_ENGRAM_TAU="${LLAMA_KV_ENGRAM_TAU:-0.035}"
 export LLAMA_KV_ENGRAM_STATS="${LLAMA_KV_ENGRAM_STATS:-1}"
 export GGML_CUDA_CUBLAS_COMPUTE_TYPE="${GGML_CUDA_CUBLAS_COMPUTE_TYPE:-bf16}"
@@ -98,15 +108,16 @@ if [ -n "$PLE_ENGRAM_PATH" ] && [ -f "$PLE_ENGRAM_PATH" ]; then
     set -- --ple "$PLE_ENGRAM_PATH" --lazy-mode on --load-mode none "$@"
 fi
 
-if [ -z "${CTX_SIZE+x}" ]; then
-    if [ "${LLAMA_LOOP_PASSES:-1}" -ge 4 ]; then
-        CTX_SIZE=98304
-    else
-        CTX_SIZE=131072
-    fi
+CTX_SIZE="${CTX_SIZE:-256000}"
+NP="${NP:-2}"
+REASONING_BUDGET="${REASONING_BUDGET:-65535}"
+CODA_MOE_BUFT="${LLAMA_CODA_MOE_BUFT:-CUDA_DMA}"
+
+if [ "$CODA_MOE_BUFT" != "none" ] && [ "$CODA_MOE_BUFT" != "CUDA0" ]; then
+    set -- -ot "blk\\.3[3456789]\\.ffn_(gate|up|down|gate_up)_exps\\.(weight|suh|svh)=$CODA_MOE_BUFT" "$@"
 fi
 
-# Full GPU-resident KV + GDN recurrent states + QSA indexer (unified ctx, 1 slot, CUDA Graphs ON)
+# Unified 2x 128K VRAM Q4_0 KV + GDN + Indexer; L33..39 coda MoE routed via zero-copy GPU PCIe DMA (CUDA_DMA)
 exec "$LLAMA_SERVER_BIN" \
     -m "$MODEL_PATH" \
     -ngl 999 \
@@ -116,9 +127,9 @@ exec "$LLAMA_SERVER_BIN" \
     -ctk q4_0 \
     -ctv q4_0 \
     -c "$CTX_SIZE" \
-    -np 1 \
-    -b 2048 \
-    -ub 512 \
+    -np "$NP" \
+    -b 1024 \
+    -ub 256 \
     -t "$THREADS" \
     -tb "$THREADS" \
     --host "$HOST" \
@@ -128,7 +139,7 @@ exec "$LLAMA_SERVER_BIN" \
     --reasoning on \
     --reasoning-format deepseek \
     --reasoning-effort low \
-    --reasoning-budget -1 \
+    --reasoning-budget "$REASONING_BUDGET" \
     --temp 1.0 \
     --top-p 0.95 \
     --top-k 20 \

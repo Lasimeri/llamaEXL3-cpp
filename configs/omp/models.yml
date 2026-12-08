@@ -1,4 +1,4 @@
-# omp provider profile for llamaEXL3-cpp (Qwen4-35B-A3B EXL3 4bpw + sliderforthewin v2.2 T=3 + KV-Engram)
+# omp provider profile for llamaEXL3-cpp (Qwen4-35B-A3B EXL3 4bpw + T=4 Adaptive PLE-LoopCD + CUDA_DMA + RAM KV-Engrams)
 # Loopback only: http://127.0.0.1:8202/v1
 providers:
   llama-loop:
@@ -7,12 +7,12 @@ providers:
     auth: none
     models:
       - id: qwen4-35b-a3b-exl3-4bpw
-        name: Qwen4-35B-A3B EXL3 4bpw + T=3 Loop + BF16 KV-Engrams (Q4_0 KV, 128K GPU-KV)
+        name: Qwen4-35B-A3B EXL3 4bpw + T=4 Adaptive PLE-LoopCD + CUDA_DMA + RAM KV-Engrams (2x 128K VRAM-KV)
         reasoning: true
         input: [text]
-        # 98304 prompt + 32768 output = 131072 = server -c 131072
-        contextWindow: 131072
-        maxTokens: 32768
+        # 2x 128K unified VRAM-KV (256,000 cells, 2 slots) + 65,535 max reasoning/output tokens
+        contextWindow: 128000
+        maxTokens: 65535
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
         thinking:
           mode: effort

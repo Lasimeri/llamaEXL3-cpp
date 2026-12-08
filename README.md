@@ -20,9 +20,15 @@ Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](READM
      - **`halofx` Qwen4-Looping** (`adapter.safetensors`, `T=2`, `L16..23`, `exit_gate=0.2744`, `3.00 MiB`)
      - **`xupremix` legacy SFT LoRA** (`ckpt_final.safetensors`, `T=3`, `coda_start=32`)
      - **`stock`** (`T=1`, frozen base model)
-   - **Native LoopCD (Loop-wise Contrastive Decoding, `arXiv:2610.02185`)**:
-     - **`LoopCD-Hidden` (default at `T=3`)**: Extrapolates the final core state $m_{T-1}$ against reference pass $m_{\text{ref}}$ (`first` = $s_0$ or `prev` = $m_{T-2}$) via $h_{\text{cd}} = m_{T-1} + \omega (m_{T-1} - m_{\text{ref}})$ with scale-folded `per_stream` or `global` RMS matching (`eps=1e-6`), zero extra output passes and zero extra KV cache (`omega=0.15`, `cd_ref=first`, `cd_rms_mode=per_stream`).
+   - **Native LoopCD + Adaptive PLE-Conditioned LoopCD-Hidden (`arXiv:2610.02185`)**:
+     - **`LoopCD-Hidden`**: Extrapolates the final core state $m_{T-1}$ against reference pass $m_{\text{ref}}$ (`first` = $s_0$ or `prev` = $m_{T-2}$) with scale-folded `per_stream` or `global` RMS matching (`eps=1e-6`), zero extra output passes, and zero extra KV cache.
+     - **Adaptive PLE Bridge (`LLAMA_LOOP_PLE=1`)**: Taps Qwen4's native L1 PLE residual $E = \text{gated} + \text{conv\_out}$ directly inside `build_ple()` (zero extra subtraction ops, zero extra PLE disk lookups), caches `ple_l2` once per ubatch, and applies scalar-folded per-stream modulation $B'_p = B_p + \text{bound}((\beta_p \cos(E, h_{p-1}-A))(B_p - A))$ with pass decay $\beta_p = \beta_0 d^{p-1}$, relative L2 drift cap $\eta$, scale-folded per-stream RMS matching, optional direct PLE residual ($\alpha_t = 0$ default), and branchless IEEE-754 `clamp(x,0,1) - clamp(-x,0,1)` NaN/Inf neutralization.
+     - **Adaptive LoopCD-Hidden (`LLAMA_LOOP_CD_ADAPTIVE=1`)**: Modulates $\omega_{\text{eff}} = \omega_{\max} C [(1 - \lambda) + \lambda P]$ per token and per stream from recurrent convergence $C = \frac{1 + \cos(d_3, d_4)}{2}$ and PLE agreement $P = \frac{1 + \cos(E, h_4 - h_1)}{2}$ (fused into a single `scale_bias`), bounded by `LLAMA_LOOP_CD_MAX_DRIFT` and per-stream RMS matched.
      - **`LoopCD-Logits` (optional, `LLAMA_LOOP_CD_MODE=logits`)**: Projects the output-cropped reference pass through `hc_head_mix + lm_head` and applies $z_{\text{cd}} = z_{\text{final}} + \omega (z_{\text{final}} - z_{\text{ref}})$ directly in vocabulary logit space.
+
+4. **Direct GPU PCIe Zero-Copy DMA (`CUDA_DMA`, `ggml-cuda/ggml-cuda.cu`, `exl3-gemv.cu`, `common/arg.cpp`)**
+   - Dedicated `CUDA_DMA` pinned GPU-mapped host buffer type (`cudaHostAllocMapped | cudaHostAllocPortable`) selectable via `-ot '<regex>=CUDA_DMA'`.
+   - Leaves ordinary `CUDA_Host` untouched (preserving mutable input-copy safety and `set_tensor_async`/`get_tensor_async` invariants) while allowing `CUDA0` to stream offloaded EXL3 MoE weights directly from System RAM over PCIe DMA with zero CPU AVX2+FMA3 execution, zero `128 MiB` blind full-tensor copies, zero `L33..39` GPU-CPU graph splits (`splits: 22/16 -> 2`), and `100%` CUDA Graph capture (`11.58 GB/s` / `96.7%` of PCIe Gen4 x8 `cudaMemcpyAsync` ceiling with `>= 512` concurrent block tuning in `exl3-gemv.cu`).
 
 3. **5-Order BF16 KV-Cache Engram Repair (`src/llama-kv-engram.cpp`, `ggml-cuda/fattn-engram.cu`, `set-rows.cu`)**
    - Compensates for `Q4_0` KV-cache quantization (`-ctk q4_0 -ctv q4_0`) using 5-order BF16 residual engrams (Unigram, Bigram, Trigram, Quadgram, Infini-gram) governed by the dynamic parameter controller:
@@ -96,6 +102,7 @@ Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](READM
 | Live `:8202` Short Decode | `11.33 tok/s` | -- | **`42.81 - 43.38 tok/s`** | **`3.83x`** live speedup |
 | Live `:8202` `T=3 + LoopCD` (`ω=0.15`) | -- | `42.00 tok/s` (`ω=0.0`) | **`41.70 - 41.81 tok/s`** | **`+0.11 ms/tok` (`0.46%`)** LoopCD-Hidden tax, `100%` CUDA Graph replay |
 | Live `:8202` `T=4 + LoopCD` (`ω=0.15`) | -- | -- | **`35.35 - 36.08 tok/s`** | `96K` GPU-KV (`22` KV layers), `674 MiB` free VRAM, `100%` CUDA Graph replay |
+| Live `:8202` `T=4 + Adaptive PLE-LoopCD + CUDA_DMA` (`2x 128K` VRAM KV) | `26.05 - 27.15 tok/s` (`L33..39=CPU`, `splits=22/16`) | `211.65 tok/s` (`8.1K` pp, CPU split) | **`28.74 - 28.82 tok/s` tg / `225.16 tok/s` pp** | **`splits = 2`**, `2,714 MiB` `L33..39` on `CUDA_DMA`, `8,192 MiB` RAM KV-engrams (`VRAM_MB=0`), `974 MiB` free VRAM |
 | Long Decode (`22,717` tok) | `8.76 tok/s` (`114.16 ms/tok`) | `40.93 tok/s` (`24.43 ms/tok`) | **`38.02 tok/s`** (`26.30 ms/tok`) | **`+1.87 ms/tok` (`7.6%`)** engram overhead (`4.34x` vs baseline) |
 | Long Prefill (`22,717` tok) | `173.36 tok/s` (`131.04 s`) | -- | **`246.29 tok/s`** (`92.24 s`) | `tiles=0`, zero CPU rescans |
 | Q4 KV Reconstruction @ `22.7K` | `rel-RMSE 0.0857 -> 0.00014` | Raw Q4 (`0.08574 / 0.08503`) | **`0.00014 / 0.00014` (`MSE -100.00%`)** | `RAM_hits=3,075,579 (100.00%)`, `P_E=610,111,281 (R=1.4532)` |
@@ -167,9 +174,20 @@ Switch loop adapters cleanly on the configured port without affecting other `lla
 | `LLAMA_LOOP_CD_REF` | `first` | Reference pass for LoopCD: `first` ($s_0$, optimal for `T=3`) or `prev` ($m_{T-2}$) |
 | `LLAMA_LOOP_CD_RMS_MATCH` | `1` | Preserve RMS norm of $m_{T-1}$ after `LoopCD-Hidden` extrapolation (`1` on, `0` off) |
 | `LLAMA_LOOP_CD_RMS_MODE` | `per_stream` | RMS normalization scope: `per_stream` (per HC stream, required for Qwen4 v2.2) or `global` |
+| `LLAMA_LOOP_PLE` | `1` (`sliderforthewin`) / `0` (engine default) | Enable (`1`) or bypass (`0`, bit-exact parity) Adaptive PLE-conditioned recurrent bridge |
+| `LLAMA_LOOP_PLE_MODE` | `adaptive_gate` | PLE bridge controller mode: `adaptive_gate` or `off` |
+| `LLAMA_LOOP_PLE_BETA` | `0.10` | Initial bridge modulation strength $\beta_0$ at pass `p=1` (`T=2`) |
+| `LLAMA_LOOP_PLE_DECAY` | `0.75` | Per-pass decay $d$ in $\beta_p = \beta_0 d^{p-1}$ (`0.1000`, `0.0750`, `0.0563`) |
+| `LLAMA_LOOP_PLE_ALPHA` | `0.0` | Optional scale-aligned direct PLE residual injection (`0.0` = gate-only, zero extra nodes) |
+| `LLAMA_LOOP_PLE_MAX_DRIFT` | `0.10` | Relative L2 perturbation ceiling $\eta$ per stream on PLE bridge updates |
+| `LLAMA_LOOP_CD_ADAPTIVE` | `1` (`sliderforthewin`) / `0` (engine default) | Enable (`1`) dynamic convergence + PLE-gated `LoopCD-Hidden` or fixed scalar (`0`) |
+| `LLAMA_LOOP_CD_PLE_LAMBDA` | `0.25` | PLE compatibility weight $\lambda \in [0, 1]$ inside $\omega_{\text{eff}}$ |
+| `LLAMA_LOOP_CD_MAX_DRIFT` | `0.15` | Relative L2 perturbation ceiling on adaptive contrastive hidden-state updates |
+| `LLAMA_CODA_MOE_BUFT` | `CUDA_DMA` | Buffer type for `L33..39` coda MoE offload (`CUDA_DMA` zero-copy PCIe DMA, `CPU`, or `CUDA0`) |
+| `REASONING_BUDGET` | `65535` | Maximum reasoning token budget passed to `--reasoning-budget` |
 | `LLAMA_KV_ENGRAM` | `1` | Enable (`1`) or disable (`0`, benchmarking only) 5-order BF16 KV-cache engram repair |
-| `LLAMA_KV_ENGRAM_VRAM_MB` | `384` | Tier-1 GDDR6X hot-engram mirror budget in MiB (`393,216` slots at `384 MiB`) |
-| `LLAMA_KV_ENGRAM_RAM_MB` | `4096` | Tier-2 pinned host RAM hot-cache budget in MiB (`4,194,304` slots, zero evictions to `~100K+` ctx) |
+| `LLAMA_KV_ENGRAM_VRAM_MB` | `0` (`2x 128K`) / `384` (`1x 96K`) | Tier-1 GDDR6X hot-engram mirror budget in MiB (`0` = `100%` System RAM zero-copy) |
+| `LLAMA_KV_ENGRAM_RAM_MB` | `8192` | Tier-2 pinned host RAM hot-cache budget in MiB (`8,388,608` slots at `8,192 MiB`) |
 | `LLAMA_KV_ENGRAM_NVME_MB` | `8192` | Tier-3 NVMe overflow arena size in MiB |
 | `LLAMA_KV_ENGRAM_PATH` | `./kv-engram.bf16` | Backing file path for the Tier-3 NVMe arena |
 | `LLAMA_KV_ENGRAM_TAU` | `0.035` | Base dynamic residual threshold (`tau_base`) |

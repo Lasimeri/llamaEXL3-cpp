@@ -236,6 +236,17 @@ static void parse_tensor_buffer_overrides(const std::string & value, std::vector
         if (buft) {
             buft_list[ggml_backend_buft_name(buft)] = buft;
         }
+        auto * reg = ggml_backend_dev_backend_reg(dev);
+        if (reg) {
+            using get_dma_buft_t = ggml_backend_buffer_type_t (*)(void);
+            auto fn = (get_dma_buft_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_get_dma_buffer_type");
+            if (fn) {
+                auto * dma_buft = fn();
+                if (dma_buft) {
+                    buft_list[ggml_backend_buft_name(dma_buft)] = dma_buft;
+                }
+            }
+        }
     }
 
     for (const auto & override : string_split<std::string>(value, ',')) {

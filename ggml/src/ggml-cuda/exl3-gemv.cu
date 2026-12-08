@@ -699,8 +699,11 @@ void ggml_cuda_exl3_mul_mat_id_gemv(ggml_backend_cuda_context & ctx, ggml_tensor
     }
 
     // With doubled KTILES_MAX=256 (BF162 shared mem), ksplit stays 1 up to K=4096!
+    // When weights live in CUDA_DMA pinned host RAM, push concurrency >= 512 blocks to saturate PCIe DMA latency hiding.
+    const bool host_dma = src0->buffer != nullptr && ggml_backend_buffer_is_host(src0->buffer);
+    const int min_blocks = host_dma ? std::max(nsm * 4, 512) : (nsm * 4);
     const int ks_min  = (kt + 255) / 256;
-    const int target  = std::max(1, (nsm * 4 + n_pairs - 1) / n_pairs);
+    const int target  = std::max(1, (min_blocks + n_pairs - 1) / n_pairs);
     int ksplit        = std::max(ks_min, (target + nt - 1) / nt);
     ksplit            = std::min(ksplit, std::max(1, kt / 8));
     ksplit            = std::max(ksplit, ks_min);
@@ -712,7 +715,7 @@ void ggml_cuda_exl3_mul_mat_id_gemv(ggml_backend_cuda_context & ctx, ggml_tensor
     float * out_part = post ? part_buf.alloc((size_t) n_pairs * ksplit * N) : nullptr;
 
     const int n_items = nt * ksplit;
-    const dim3 grid_mm(std::min(n_items, nsm * 4), n_pairs);
+    const dim3 grid_mm(std::min(n_items, std::max(nsm * 4, 128)), n_pairs);
     if (is_mcg) {
         exl3_gemv_id_launch_bits<true>(
             bits, grid_mm, (const char *) src0->data, src0->nb[2],
