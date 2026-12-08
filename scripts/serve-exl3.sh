@@ -108,16 +108,28 @@ if [ -n "$PLE_ENGRAM_PATH" ] && [ -f "$PLE_ENGRAM_PATH" ]; then
     set -- --ple "$PLE_ENGRAM_PATH" --lazy-mode on --load-mode none "$@"
 fi
 
-CTX_SIZE="${CTX_SIZE:-256000}"
+KV_OFFLOAD="${KV_OFFLOAD:-0}"
+if [ -z "${CTX_SIZE+x}" ]; then
+    if [ "$KV_OFFLOAD" = "0" ]; then
+        CTX_SIZE=1000000
+    else
+        CTX_SIZE=256000
+    fi
+fi
 NP="${NP:-2}"
 REASONING_BUDGET="${REASONING_BUDGET:-65535}"
 CODA_MOE_BUFT="${LLAMA_CODA_MOE_BUFT:-CUDA_DMA}"
+
+if [ "$KV_OFFLOAD" = "0" ]; then
+    set -- --no-kv-offload "$@"
+fi
 
 if [ "$CODA_MOE_BUFT" != "none" ] && [ "$CODA_MOE_BUFT" != "CUDA0" ]; then
     set -- -ot "blk\\.3[3456789]\\.ffn_(gate|up|down|gate_up)_exps\\.(weight|suh|svh)=$CODA_MOE_BUFT" "$@"
 fi
 
-# Unified 2x 128K VRAM Q4_0 KV + GDN + Indexer; L33..39 coda MoE routed via zero-copy GPU PCIe DMA (CUDA_DMA)
+# Unified Q4_0 KV (default: KV_OFFLOAD=0 -> 2x 500K System-RAM KV; KV_OFFLOAD=1 -> 2x 128K VRAM KV)
+# L33..39 coda MoE routed via zero-copy GPU PCIe DMA (CUDA_DMA)
 exec "$LLAMA_SERVER_BIN" \
     -m "$MODEL_PATH" \
     -ngl 999 \

@@ -7,11 +7,12 @@ providers:
     auth: none
     models:
       - id: qwen4-35b-a3b-exl3-4bpw
-        name: Qwen4-35B-A3B EXL3 4bpw + T=4 Adaptive PLE-LoopCD + CUDA_DMA + RAM KV-Engrams (2x 128K VRAM-KV)
+        name: Qwen4-35B-A3B EXL3 4bpw + T=4 Adaptive PLE-LoopCD + CUDA_DMA (2x 500K RAM Q4_0 KV)
         reasoning: true
         input: [text]
-        # 2x 128K unified VRAM-KV (256,000 cells, 2 slots) + 65,535 max reasoning/output tokens
-        contextWindow: 128000
+        # 2x 500K unified System-RAM KV (1,000,192 cells across 2 slots) + 65,535 max reasoning/output tokens
+        # For 2x 128K VRAM-KV mode (KV_OFFLOAD=1), lower contextWindow to 128000.
+        contextWindow: 500000
         maxTokens: 65535
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }
         thinking:
