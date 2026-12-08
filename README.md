@@ -94,6 +94,8 @@ Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](READM
 | :--- | :--- | :--- | :--- | :--- |
 | Short Decode (`20` tok) | `16.35 tok/s` (`61.16 ms/tok`) | `44.29 tok/s` (`22.58 ms/tok`) | **`43.84 tok/s`** (`22.81 ms/tok`) | **`+0.23 ms/tok` (`1.0%`)** engram overhead (`2.68x` vs baseline) |
 | Live `:8202` Short Decode | `11.33 tok/s` | -- | **`42.81 - 43.38 tok/s`** | **`3.83x`** live speedup |
+| Live `:8202` `T=3 + LoopCD` (`ω=0.15`) | -- | `42.00 tok/s` (`ω=0.0`) | **`41.70 - 41.81 tok/s`** | **`+0.11 ms/tok` (`0.46%`)** LoopCD-Hidden tax, `100%` CUDA Graph replay |
+| Live `:8202` `T=4 + LoopCD` (`ω=0.15`) | -- | -- | **`35.35 - 36.08 tok/s`** | `96K` GPU-KV (`22` KV layers), `674 MiB` free VRAM, `100%` CUDA Graph replay |
 | Long Decode (`22,717` tok) | `8.76 tok/s` (`114.16 ms/tok`) | `40.93 tok/s` (`24.43 ms/tok`) | **`38.02 tok/s`** (`26.30 ms/tok`) | **`+1.87 ms/tok` (`7.6%`)** engram overhead (`4.34x` vs baseline) |
 | Long Prefill (`22,717` tok) | `173.36 tok/s` (`131.04 s`) | -- | **`246.29 tok/s`** (`92.24 s`) | `tiles=0`, zero CPU rescans |
 | Q4 KV Reconstruction @ `22.7K` | `rel-RMSE 0.0857 -> 0.00014` | Raw Q4 (`0.08574 / 0.08503`) | **`0.00014 / 0.00014` (`MSE -100.00%`)** | `RAM_hits=3,075,579 (100.00%)`, `P_E=610,111,281 (R=1.4532)` |
@@ -159,7 +161,7 @@ Switch loop adapters cleanly on the configured port without affecting other `lla
 | :--- | :--- | :--- |
 | `LLAMA_LOOP_PROFILE` | `sliderforthewin` | Adapter preset: `sliderforthewin`, `0xbakeer`, `halofx`, `xupremix`, `stock` |
 | `LLAMA_LOOP_ADAPTER` | (profile-selected) | Explicit path to loop `.safetensors` file (overrides `LLAMA_LOOP_PROFILE`) |
-| `LLAMA_LOOP_PASSES` | `3` (`2` for `halofx`) | Recurrent loop pass count `T` |
+| `LLAMA_LOOP_PASSES` | `4` (`sliderforthewin`), `3` (`0xbakeer`), `2` (`halofx`) | Recurrent loop pass count `T` (`1..8`) |
 | `LLAMA_LOOP_CD_MODE` | `hidden` | LoopCD variant: `hidden` (zero-overhead hidden contrast) or `logits` (vocabulary logit contrast) |
 | `LLAMA_LOOP_CD_OMEGA` | `0.15` (`0.0` for `stock`) | LoopCD guidance strength $\omega$ (`0.0` disables LoopCD) |
 | `LLAMA_LOOP_CD_REF` | `first` | Reference pass for LoopCD: `first` ($s_0$, optimal for `T=3`) or `prev` ($m_{T-2}$) |
@@ -174,7 +176,7 @@ Switch loop adapters cleanly on the configured port without affecting other `lla
 | `LLAMA_KV_ENGRAM_STATS` | `1` | Log engram reconstruction and reset telemetry (`kv_engram: RESET complete`) |
 | `MODEL_PATH` | `./weights/Qwen4-35B-A3B-EXL3-4bpw.EXL3GGUF` | Path to `.EXL3GGUF` weights |
 | `PLE_ENGRAM_PATH` | `./weights/engram/Qwen4-35B-A3B-engram-BF16.gguf_file` | Optional PLE BF16 engram shard path (omitted automatically if unset/absent) |
-| `CTX_SIZE` | `131072` | Unified GPU KV context window (`128K` leaves `~850 MiB` free on 24 GiB RTX 3090 Ti with `384 MiB` Tier-1 mirror) |
+| `CTX_SIZE` | `98304` (`T>=4`) / `131072` (`T<=3`) | Unified GPU KV context window (auto-fits `24 GiB` RTX 3090 Ti while retaining full `384 MiB` Tier-1 mirror) |
 
 ---
 
