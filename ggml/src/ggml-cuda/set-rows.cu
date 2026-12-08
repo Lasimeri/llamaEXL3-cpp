@@ -396,8 +396,6 @@ void set_rows_cuda<half, int64_t>(ggml_backend_cuda_context & ctx, const ggml_te
     }
 }
 
-namespace {
-
 struct engram_write_host_reg {
     void * dev_base = nullptr;
     size_t bytes    = 0;
@@ -542,8 +540,6 @@ struct engram_prefill_bufs {
 
 static std::mutex g_prefill_mtx;
 static engram_prefill_bufs g_prefill[GGML_CUDA_MAX_DEVICES];
-
-} // namespace
 
 bool ggml_cuda_kv_engram_prepare_write_graph(ggml_tensor * dst) {
     if (!ggml_kv_engram_is_write_hook(dst->extra)) return true;

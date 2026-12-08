@@ -6304,6 +6304,20 @@ void ggml_compute_forward_clamp(
         case GGML_TYPE_I32:
         case GGML_TYPE_I64:
         case GGML_TYPE_F64:
+        case GGML_TYPE_EXL3_2:
+        case GGML_TYPE_EXL3_3:
+        case GGML_TYPE_EXL3_4:
+        case GGML_TYPE_EXL3_5:
+        case GGML_TYPE_EXL3_6:
+        case GGML_TYPE_EXL3_7:
+        case GGML_TYPE_EXL3_8:
+        case GGML_TYPE_EXL3_MCG_2:
+        case GGML_TYPE_EXL3_MCG_3:
+        case GGML_TYPE_EXL3_MCG_4:
+        case GGML_TYPE_EXL3_MCG_5:
+        case GGML_TYPE_EXL3_MCG_6:
+        case GGML_TYPE_EXL3_MCG_7:
+        case GGML_TYPE_EXL3_MCG_8:
         case GGML_TYPE_COUNT:
             {
                 GGML_ABORT("fatal error");

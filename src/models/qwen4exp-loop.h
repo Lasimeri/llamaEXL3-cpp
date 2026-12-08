@@ -639,9 +639,18 @@ struct qwen4exp_loop_state {
         const int64_t key_dim = ssm_hk * ssm_dv;
         const int64_t conv_dim = 2 * key_dim + val_dim;
 
-        entries.resize(std::max(0, T - 1));
-        mixers.assign(std::max(0, T - 1), std::vector<qwen4exp_cross_pass_mixer>(n_core));
-        core_loras.assign(std::max(0, T - 1), std::vector<qwen4exp_layer_loras>(n_core));
+        const size_t n_extra_passes = (size_t) std::max(0, T - 1);
+        entries.resize(n_extra_passes);
+        mixers.clear();
+        mixers.resize(n_extra_passes);
+        for (auto & row : mixers) {
+            row.resize((size_t) n_core);
+        }
+        core_loras.clear();
+        core_loras.resize(n_extra_passes);
+        for (auto & row : core_loras) {
+            row.resize((size_t) n_core);
+        }
         coda_loras.resize(cfg.coda_lora_layers);
 
         enum gdn_tile_kind { TILE_NONE = 0, TILE_QKV, TILE_Z, TILE_AB, TILE_OUT };
@@ -727,8 +736,12 @@ struct qwen4exp_loop_state {
         int n_mixers_loaded = 0;
 
         if (cfg.mode == "depth_attnres") {
-            da_entries.resize(std::max(0, T - 1));
-            da_mixers.assign(std::max(0, T - 1), std::vector<qwen4exp_depth_attnres_block>(n_core));
+            da_entries.resize(n_extra_passes);
+            da_mixers.clear();
+            da_mixers.resize(n_extra_passes);
+            for (auto & row : da_mixers) {
+                row.resize((size_t) n_core);
+            }
 
             auto load_da_block = [&](ggml_backend_buffer_type_t buft, qwen4exp_depth_attnres_block & blk,
                                      const std::string & pfx, bool is_entry, int pass_p, int p_idx, int rem_idx) {

@@ -9,8 +9,6 @@
 #include <mutex>
 #include <unordered_map>
 
-namespace {
-
 static constexpr int ENGRAM_NWARPS = 8;
 
 struct cuda_engram_staging {
@@ -1049,8 +1047,6 @@ k_flash_attn_engram_splitk_reduce(
         dst_row[r * 32 + lane] = out_reg[r] * inv_S;
     }
 }
-
-} // namespace
 
 bool ggml_cuda_kv_engram_prepare_attn_graph(int dev, ggml_tensor * dst) {
     if (!ggml_kv_engram_is_attn_hook(dst->extra)) return true;

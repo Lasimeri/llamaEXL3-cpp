@@ -421,6 +421,19 @@ void llama_kv_engram::drain_pending_decode_writes() {
     }
 }
 
+void llama_kv_engram::clear_zc_owner_ref(uint32_t owner_ref) {
+    if (owner_ref == OWNER_NONE) return;
+    const int32_t  is_v     = (int32_t)((owner_ref >> 30) & 1u);
+    const int32_t  ikv      = (int32_t)((owner_ref >> 25) & 31u);
+    const int32_t  order    = (int32_t)((owner_ref >> 22) & 7u);
+    const uint32_t cell_idx = owner_ref & 0x3FFFFFu;
+    if (ikv < 0 || ikv >= n_kv_layers_ || order < 0 || order >= GGML_KV_ENGRAM_N_ORDERS || cell_idx >= total_cells_) {
+        return;
+    }
+    int32_t * arr = (is_v ? zc_v_ids_flat_.data() : zc_k_ids_flat_.data()) + (size_t)ikv * zc_layer_stride_;
+    __atomic_store_n(&arr[(size_t)cell_idx * GGML_KV_ENGRAM_N_ORDERS + (size_t)order], -1, __ATOMIC_RELEASE);
+}
+
 void llama_kv_engram::sync_zc_epochs_if_needed() {
     const uint64_t cur_ep = evict_epoch_.load(std::memory_order_acquire);
     uint32_t cur_slots_max = 0;
@@ -448,11 +461,11 @@ void llama_kv_engram::sync_zc_epochs_if_needed() {
                 if (ks != INVALID_SLOT && ks < cur_slots_max) {
                     const uint32_t ridx = slot_to_ram_[ks];
                     if (ridx != INVALID_SLOT) {
-                        ram_meta_[ridx].ref_bit = 1;
+                        ram_meta_[ridx].ref_bit = ram_meta_[ridx].shared ? 2 : 1;
                         k_dst[o] = (int32_t)ridx;
                     } else {
-                        (void)ram_acquire_locked(ks, false, false);
-                        k_dst[o] = (slot_to_ram_[ks] != INVALID_SLOT) ? (int32_t)slot_to_ram_[ks] : -1;
+                        // NEVER re-hydrate cold NVMe slots during epoch sync (prevents Belady thrashing!)
+                        k_dst[o] = -1;
                     }
                 } else {
                     k_dst[o] = -1;
@@ -461,18 +474,17 @@ void llama_kv_engram::sync_zc_epochs_if_needed() {
                 if (vs != INVALID_SLOT && vs < cur_slots_max) {
                     const uint32_t ridx = slot_to_ram_[vs];
                     if (ridx != INVALID_SLOT) {
-                        ram_meta_[ridx].ref_bit = 1;
+                        ram_meta_[ridx].ref_bit = ram_meta_[ridx].shared ? 2 : 1;
                         v_dst[o] = (int32_t)ridx;
                     } else {
-                        (void)ram_acquire_locked(vs, false, false);
-                        v_dst[o] = (slot_to_ram_[vs] != INVALID_SLOT) ? (int32_t)slot_to_ram_[vs] : -1;
+                        v_dst[o] = -1;
                     }
                 } else {
                     v_dst[o] = -1;
                 }
             }
         }
-        zc_epoch_[ikv] = evict_epoch_.load(std::memory_order_acquire);
+        zc_epoch_[ikv] = cur_ep;
     }
 }
 
@@ -784,8 +796,22 @@ void llama_kv_engram::on_cell_cp(uint32_t src_global_cell, uint32_t dst_global_c
         }
     }
     if (!dec_slots.empty() || !inc_slots.empty()) {
-        std::lock_guard<std::mutex> slk(store_mtx_);
-        adjust_refcounts_locked(dec_slots, inc_slots);
+        {
+            std::lock_guard<std::mutex> slk(store_mtx_);
+            adjust_refcounts_locked(dec_slots, inc_slots);
+        }
+        if (!inc_slots.empty()) {
+            std::lock_guard<std::mutex> clk(cache_mtx_);
+            for (uint32_t sid : inc_slots) {
+                if (sid < slot_to_ram_.size()) {
+                    const uint32_t ridx = slot_to_ram_[sid];
+                    if (ridx != INVALID_SLOT) {
+                        ram_meta_[ridx].owner_ref = OWNER_NONE;
+                        ram_meta_[ridx].shared    = 1;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -812,7 +838,7 @@ void llama_kv_engram::nvme_read_slot(uint32_t slot_id, uint16_t * data) {
 uint16_t * llama_kv_engram::ram_acquire_locked(uint32_t slot_id, bool is_new_write, bool is_prefetch) {
     const uint32_t existing = slot_to_ram_[slot_id];
     if (existing != INVALID_SLOT) {
-        ram_meta_[existing].ref_bit = 1;
+        ram_meta_[existing].ref_bit = ram_meta_[existing].shared ? 2 : 1;
         if (!is_prefetch) {
             std::lock_guard<std::mutex> slk(stats_mtx_);
             stats_.ram_hits++;
@@ -820,7 +846,8 @@ uint16_t * llama_kv_engram::ram_acquire_locked(uint32_t slot_id, bool is_new_wri
         return ram_slab_.data() + (size_t)existing * slot_elems_;
     }
 
-    // Clock-LRU victim selection within bounded Tier-2 RAM budget
+    // 2-level Clock-LRU victim selection within bounded Tier-2 RAM budget:
+    // Shared basis orders (0..3) carry ref_bit=2 so cold unique Order-4 slots evict first.
     uint32_t victim = 0;
     while (true) {
         ram_cache_slot & m = ram_meta_[clock_hand_];
@@ -829,7 +856,7 @@ uint16_t * llama_kv_engram::ram_acquire_locked(uint32_t slot_id, bool is_new_wri
             clock_hand_ = (clock_hand_ + 1) % ram_cap_slots_;
             break;
         }
-        m.ref_bit = 0;
+        m.ref_bit--;
         clock_hand_ = (clock_hand_ + 1) % ram_cap_slots_;
     }
 
@@ -842,12 +869,19 @@ uint16_t * llama_kv_engram::ram_acquire_locked(uint32_t slot_id, bool is_new_wri
             stats_.nvme_evictions++;
         }
         slot_to_ram_[vm.slot_id] = INVALID_SLOT;
-        evict_epoch_.fetch_add(1, std::memory_order_release);
+        if (vm.owner_ref != OWNER_NONE) {
+            // O(1) lock-free invalidation of the single owning cell in zc_{k,v}_ids_flat_ (zero epoch bump!)
+            clear_zc_owner_ref(vm.owner_ref);
+        } else {
+            evict_epoch_.fetch_add(1, std::memory_order_release);
+        }
     }
 
-    vm.slot_id = slot_id;
-    vm.ref_bit = 1;
-    vm.dirty   = is_new_write ? 1 : 0;
+    vm.slot_id   = slot_id;
+    vm.owner_ref = OWNER_NONE;
+    vm.ref_bit   = 1;
+    vm.dirty     = is_new_write ? 1 : 0;
+    vm.shared    = 0;
     slot_to_ram_[slot_id] = victim;
 
     if (is_new_write) {
@@ -1001,6 +1035,7 @@ void llama_kv_engram::recalculate_repair_requirements_locked(bool force_contract
         // Only evict cold entries when Tier-2 RAM occupancy is high (> 70%) or when sweeping dead slots
         // whose KV cells were cleared, preserving hot shared n-gram basis in RAM when headroom exists.
         uint64_t demoted = 0;
+        uint64_t demoted_shared = 0;
         {
             std::lock_guard<std::mutex> clk(cache_mtx_);
             uint32_t ram_used = 0;
@@ -1023,15 +1058,22 @@ void llama_kv_engram::recalculate_repair_requirements_locked(bool force_contract
                         rm.dirty = 0;
                     }
                     slot_to_ram_[rm.slot_id] = INVALID_SLOT;
-                    rm.slot_id = INVALID_SLOT;
-                    rm.ref_bit = 0;
+                    if (rm.owner_ref != OWNER_NONE) {
+                        clear_zc_owner_ref(rm.owner_ref);
+                    } else {
+                        demoted_shared++;
+                    }
+                    rm.slot_id   = INVALID_SLOT;
+                    rm.owner_ref = OWNER_NONE;
+                    rm.ref_bit   = 0;
+                    rm.shared    = 0;
                     if (ram_used > 0) ram_used--;
                     demoted++;
-                } else if (ram_pressured) {
-                    rm.ref_bit = 0;
+                } else if (ram_pressured && rm.ref_bit > 0) {
+                    rm.ref_bit--;
                 }
             }
-            if (demoted > 0) {
+            if (demoted_shared > 0) {
                 evict_epoch_.fetch_add(1, std::memory_order_release);
             }
             clock_hand_ = (clock_hand_ + sweep_limit) % ram_cap_slots_;
@@ -1169,24 +1211,35 @@ void llama_kv_engram::handle_kv_write(
             bool accepted = true;
             {
                 std::lock_guard<std::mutex> clk(cache_mtx_);
-                uint16_t * vec = ram_acquire_locked(sid, is_new, false);
-                if (do_write) {
-                    const uint32_t ridx = slot_to_ram_[sid];
-                    ram_meta_[ridx].dirty = 1;
-                    next_err_sq = write_and_subtract_bf16(vec, tl_res.data(), n_embd_gqa);
-                    mark_vram_slot_dirty_locked(ridx);
+                if (!do_write && slot_to_ram_[sid] == INVALID_SLOT && nvme_next_slot_ >= ram_cap_slots_) {
+                    // Under Tier-2 RAM saturation, do not stall/thrash NVMe for a speculative read-only basis test
+                    accepted = false;
                 } else {
-                    // Only apply an existing shared n-gram basis if it strictly reduces residual L2!
-                    thread_local std::vector<float> tl_trial;
-                    if ((int64_t)tl_trial.size() < n_embd_gqa) tl_trial.resize(n_embd_gqa);
-                    std::memcpy(tl_trial.data(), tl_res.data(), (size_t)n_embd_gqa * sizeof(float));
-                    const double trial_sq = subtract_immutable_bf16(vec, tl_trial.data(), n_embd_gqa);
-                    if (trial_sq < cur_err_sq) {
-                        std::memcpy(tl_res.data(), tl_trial.data(), (size_t)n_embd_gqa * sizeof(float));
-                        next_err_sq = trial_sq;
-                        shared_absorbed_sq += (cur_err_sq - trial_sq);
+                    uint16_t * vec = ram_acquire_locked(sid, is_new, false);
+                    const uint32_t ridx = slot_to_ram_[sid];
+                    if (do_write) {
+                        ram_meta_[ridx].dirty     = 1;
+                        ram_meta_[ridx].shared    = (o < 4) ? 1 : 0;
+                        ram_meta_[ridx].ref_bit   = (o < 4) ? 2 : 1;
+                        ram_meta_[ridx].owner_ref = is_new ? pack_owner_ref(ikv, is_v, o, (uint32_t)cell_idx) : OWNER_NONE;
+                        next_err_sq = write_and_subtract_bf16(vec, tl_res.data(), n_embd_gqa);
+                        mark_vram_slot_dirty_locked(ridx);
                     } else {
-                        accepted = false;
+                        // Only apply an existing shared n-gram basis if it strictly reduces residual L2!
+                        thread_local std::vector<float> tl_trial;
+                        if ((int64_t)tl_trial.size() < n_embd_gqa) tl_trial.resize(n_embd_gqa);
+                        std::memcpy(tl_trial.data(), tl_res.data(), (size_t)n_embd_gqa * sizeof(float));
+                        const double trial_sq = subtract_immutable_bf16(vec, tl_trial.data(), n_embd_gqa);
+                        if (trial_sq < cur_err_sq) {
+                            std::memcpy(tl_res.data(), tl_trial.data(), (size_t)n_embd_gqa * sizeof(float));
+                            next_err_sq = trial_sq;
+                            shared_absorbed_sq += (cur_err_sq - trial_sq);
+                            ram_meta_[ridx].owner_ref = OWNER_NONE;
+                            ram_meta_[ridx].shared    = 1;
+                            ram_meta_[ridx].ref_bit   = 2;
+                        } else {
+                            accepted = false;
+                        }
                     }
                 }
             }
@@ -1333,16 +1386,21 @@ bool llama_kv_engram::handle_prepare_layer_tile(
     const size_t est_elems = (size_t)std::min<uint32_t>(cur_slots_max, (uint32_t)max_cell * 2u) * (size_t)(d_k + d_v);
     const bool use_zerocopy = (is_decode && est_elems > decode_zc_elems) || (est_elems > vram_cap_elems);
 
+    const bool ram_saturated = (cur_slots_max > ram_cap_slots_);
     uint64_t local_ram_hits = 0;
-    auto fast_ram_idx = [&](uint32_t sid) -> uint32_t {
+    auto fast_ram_idx = [&](uint32_t sid) -> int32_t {
         const uint32_t ridx = slot_to_ram_[sid];
         if (ridx != INVALID_SLOT) {
-            ram_meta_[ridx].ref_bit = 1;
+            ram_meta_[ridx].ref_bit = ram_meta_[ridx].shared ? 2 : 1;
             local_ram_hits++;
-            return ridx;
+            return (int32_t)ridx;
+        }
+        if (ram_saturated) {
+            // Never thrash NVMe inside a full-layer scan when working set > Tier-2 RAM!
+            return -1;
         }
         (void)ram_acquire_locked(sid, false, false);
-        return slot_to_ram_[sid];
+        return (slot_to_ram_[sid] != INVALID_SLOT) ? (int32_t)slot_to_ram_[sid] : -1;
     };
 
     if (use_zerocopy && (!kv_rows || n_kv_rows == 0)) {
@@ -1495,22 +1553,32 @@ bool llama_kv_engram::handle_prepare_layer_tile(
             const uint32_t ks = cm->k_slot[o];
             if (ks != INVALID_SLOT && ks < cur_slots_max) {
                 if (stage_k_gen_[ks] != cur_gen) {
-                    stage_k_gen_[ks] = cur_gen;
-                    const int32_t loc = n_k_unique++;
-                    stage_k_local_[ks] = loc;
-                    const uint32_t ridx = fast_ram_idx(ks);
-                    std::memcpy(k_pool_ptr + (size_t)loc * d_k, ram_slab_.data() + (size_t)ridx * slot_elems_, dk_bytes);
+                    const int32_t ridx = fast_ram_idx(ks);
+                    if (ridx >= 0) {
+                        stage_k_gen_[ks] = cur_gen;
+                        const int32_t loc = n_k_unique++;
+                        stage_k_local_[ks] = loc;
+                        std::memcpy(k_pool_ptr + (size_t)loc * d_k, ram_slab_.data() + (size_t)ridx * slot_elems_, dk_bytes);
+                    } else {
+                        stage_k_gen_[ks] = cur_gen;
+                        stage_k_local_[ks] = -1;
+                    }
                 }
                 k_dst[o] = stage_k_local_[ks];
             }
             const uint32_t vs = cm->v_slot[o];
             if (vs != INVALID_SLOT && vs < cur_slots_max) {
                 if (stage_v_gen_[vs] != cur_gen) {
-                    stage_v_gen_[vs] = cur_gen;
-                    const int32_t loc = n_v_unique++;
-                    stage_v_local_[vs] = loc;
-                    const uint32_t ridx = fast_ram_idx(vs);
-                    std::memcpy(v_pool_ptr + (size_t)loc * d_v, ram_slab_.data() + (size_t)ridx * slot_elems_, dv_bytes);
+                    const int32_t ridx = fast_ram_idx(vs);
+                    if (ridx >= 0) {
+                        stage_v_gen_[vs] = cur_gen;
+                        const int32_t loc = n_v_unique++;
+                        stage_v_local_[vs] = loc;
+                        std::memcpy(v_pool_ptr + (size_t)loc * d_v, ram_slab_.data() + (size_t)ridx * slot_elems_, dv_bytes);
+                    } else {
+                        stage_v_gen_[vs] = cur_gen;
+                        stage_v_local_[vs] = -1;
+                    }
                 }
                 v_dst[o] = stage_v_local_[vs];
             }
@@ -1618,7 +1686,14 @@ void llama_kv_engram::prefetch_worker_loop() {
         }
         if (slots_to_check.empty()) continue;
 
-        // Pull only cold NVMe slots into Tier-2 RAM cache asynchronously
+        // Pull cold NVMe slots into Tier-2 RAM cache asynchronously ONLY when Tier-2 RAM has headroom
+        uint32_t cur_slots = 0;
+        {
+            std::lock_guard<std::mutex> slk(store_mtx_);
+            cur_slots = nvme_next_slot_;
+        }
+        if (cur_slots >= ram_cap_slots_) continue;
+
         std::lock_guard<std::mutex> clk(cache_mtx_);
         for (uint32_t sid : slots_to_check) {
             if (sid < nvme_max_slots_ && slot_to_ram_[sid] == INVALID_SLOT) {

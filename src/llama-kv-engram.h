@@ -149,10 +149,28 @@ private:
         uint8_t  order   = 0;
     };
 
+    static constexpr uint32_t OWNER_NONE = 0u;
+
+    // Bit-packed O(1) owner back-pointer for unique single-cell engram slots:
+    //   [31]    = valid (1 = unique single-cell owner, 0 = shared multi-cell)
+    //   [30]    = is_v  (0 = K, 1 = V)
+    //   [29:25] = ikv   (0..31)
+    //   [24:22] = order (0..4)
+    //   [21:0]  = cell_idx (0..4,194,303)
+    static inline uint32_t pack_owner_ref(int32_t ikv, int32_t is_v, int order, uint32_t cell_idx) {
+        if (ikv < 0 || ikv >= 32 || order < 0 || order >= 8 || cell_idx >= (1u << 22)) {
+            return OWNER_NONE;
+        }
+        return (1u << 31) | ((uint32_t)(is_v & 1) << 30) | ((uint32_t)(ikv & 31) << 25)
+             | ((uint32_t)(order & 7) << 22) | (cell_idx & 0x3FFFFFu);
+    }
+
     struct ram_cache_slot {
-        uint32_t slot_id  = INVALID_SLOT;
-        uint8_t  dirty    = 0;
-        uint8_t  ref_bit  = 0;
+        uint32_t slot_id   = INVALID_SLOT;
+        uint32_t owner_ref = OWNER_NONE;
+        uint8_t  dirty     = 0;
+        uint8_t  ref_bit   = 0;
+        uint8_t  shared    = 0;
     };
 
     struct prefetch_req {
@@ -205,6 +223,7 @@ private:
     void prefetch_worker_loop();
     void drain_pending_decode_writes();
     void sync_zc_epochs_if_needed();
+    void clear_zc_owner_ref(uint32_t owner_ref);
     void mark_vram_slot_dirty_locked(uint32_t ridx);
 
     llama_kv_engram_config cfg_;

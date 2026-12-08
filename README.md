@@ -29,7 +29,7 @@ Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](READM
    - **Full CUDA Graph Capture & Replay with `LLAMA_KV_ENGRAM=1`**: Fixed-address pre-registered zero-copy pointers (`zc_k_ids_flat_`, `zc_v_ids_flat_`, `zc_meta_`, `ram_slab_`, `vram_sync_`).
    - **3-Tier Memory Hierarchy**:
      - **Tier-1 GDDR6X Hot-Engram Mirror** (`LLAMA_KV_ENGRAM_VRAM_MB=384`, `393,216` BF16 slots @ `1,008 GB/s`, synced inside the captured CUDA Graph via `k_engram_sync_vram_slots` + `k_engram_clear_vram_sync`)
-     - **Tier-2 Host RAM Hot Cache** (`LLAMA_KV_ENGRAM_RAM_MB=1024`, `1,048,576` slots, Clock-LRU)
+     - **Tier-2 Host RAM Hot Cache** (`LLAMA_KV_ENGRAM_RAM_MB=4096`, `4,194,304` slots, 2-level Clock-LRU with O(1) packed `owner_ref` eviction and zero Belady NVMe thrashing)
      - **Tier-3 NVMe Overflow Arena** (`LLAMA_KV_ENGRAM_NVME_MB=8192`, `8,388,608` slots, async prefetch)
    - **1:1 KV-Cache Compaction & Reload Reset** (`src/llama-kv-cache.cpp`, `src/llama-kv-engram.cpp`):
      - Partial prefix-preserving compaction (`seq_rm` / `seq_keep` with remaining cells) invokes `engram->on_cell_rm()`, nulling removed GPU zero-copy IDs, releasing `active_refcount_`, and contracting `P_E(t)`.
@@ -71,7 +71,7 @@ Upstream `llama.cpp` documentation is preserved in [`README.llama.cpp.md`](READM
 ║  HOST RAM + NVMe CONTROL PLANE (llama-kv-engram.cpp + llama-kv-cache.cpp)                      ║
 ║                                                                                                ║
 ║  ┌──────────────────────────────┐  dirty IDs   ┌────────────────────────────────────────────┐  ║
-║  │  5-Order Dynamic Controller  │─────────────▶│  Tier-2 RAM Hot Cache: 1,024 MiB (1M slots)│  ║
+║  │  5-Order Dynamic Controller  │─────────────▶│  Tier-2 RAM Hot Cache: 4,096 MiB (4M slots)│  ║
 ║  │  P_E(t) = N_KV(t) * R(t)     │              │  Tier-3 NVMe Arena:    8,192 MiB (8M slots)│  ║
 ║  │  Orders: 1, 2, 3, 4, Infini  │              │  Clock-LRU + async prefetch (100% RAM hit) │  ║
 ║  └──────────────▲───────────────┘              └────────────────────────────────────────────┘  ║
@@ -159,7 +159,7 @@ Switch loop adapters cleanly on the configured port without affecting other `lla
 | `LLAMA_LOOP_PASSES` | `3` (`2` for `halofx`) | Recurrent loop pass count `T` |
 | `LLAMA_KV_ENGRAM` | `1` | Enable (`1`) or disable (`0`, benchmarking only) 5-order BF16 KV-cache engram repair |
 | `LLAMA_KV_ENGRAM_VRAM_MB` | `384` | Tier-1 GDDR6X hot-engram mirror budget in MiB (`393,216` slots at `384 MiB`) |
-| `LLAMA_KV_ENGRAM_RAM_MB` | `1024` | Tier-2 pinned host RAM hot-cache budget in MiB |
+| `LLAMA_KV_ENGRAM_RAM_MB` | `4096` | Tier-2 pinned host RAM hot-cache budget in MiB (`4,194,304` slots, zero evictions to `~100K+` ctx) |
 | `LLAMA_KV_ENGRAM_NVME_MB` | `8192` | Tier-3 NVMe overflow arena size in MiB |
 | `LLAMA_KV_ENGRAM_PATH` | `./kv-engram.bf16` | Backing file path for the Tier-3 NVMe arena |
 | `LLAMA_KV_ENGRAM_TAU` | `0.035` | Base dynamic residual threshold (`tau_base`) |
