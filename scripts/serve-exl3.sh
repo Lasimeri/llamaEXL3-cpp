@@ -12,7 +12,6 @@ PLE_ENGRAM_PATH="${PLE_ENGRAM_PATH:-$WEIGHTS_DIR/engram/Qwen4-35B-A3B-engram-BF1
 
 HOST="${HOST:-127.0.0.1}"
 PORT="${PORT:-8202}"
-CTX_SIZE="${CTX_SIZE:-131072}"
 THREADS="${THREADS:-8}"
 ALIAS="${ALIAS:-qwen4-35b-a3b-exl3-4bpw}"
 
@@ -29,7 +28,7 @@ if [ -z "${LLAMA_LOOP_ADAPTER+x}" ]; then
     case "$PROFILE" in
         sliderforthewin|slider|v2.2)
             export LLAMA_LOOP_ADAPTER="$ADAPTER_DIR/sliderforthewin-Looped-Qwen4-35B-A3B-v2.2/ckpt_best_alesha_v3.safetensors"
-            export LLAMA_LOOP_PASSES="${LLAMA_LOOP_PASSES:-3}"
+            export LLAMA_LOOP_PASSES="${LLAMA_LOOP_PASSES:-4}"
             export LLAMA_LOOP_CD_MODE="${LLAMA_LOOP_CD_MODE:-hidden}"
             export LLAMA_LOOP_CD_OMEGA="${LLAMA_LOOP_CD_OMEGA:-0.15}"
             export LLAMA_LOOP_CD_REF="${LLAMA_LOOP_CD_REF:-first}"
@@ -99,7 +98,15 @@ if [ -n "$PLE_ENGRAM_PATH" ] && [ -f "$PLE_ENGRAM_PATH" ]; then
     set -- --ple "$PLE_ENGRAM_PATH" --lazy-mode on --load-mode none "$@"
 fi
 
-# Full GPU-resident KV + GDN recurrent states + QSA indexer (128K unified ctx, 1 slot, CUDA Graphs ON)
+if [ -z "${CTX_SIZE+x}" ]; then
+    if [ "${LLAMA_LOOP_PASSES:-1}" -ge 4 ]; then
+        CTX_SIZE=98304
+    else
+        CTX_SIZE=131072
+    fi
+fi
+
+# Full GPU-resident KV + GDN recurrent states + QSA indexer (unified ctx, 1 slot, CUDA Graphs ON)
 exec "$LLAMA_SERVER_BIN" \
     -m "$MODEL_PATH" \
     -ngl 999 \
