@@ -1377,14 +1377,16 @@ bool llama_kv_engram::handle_prepare_layer_tile(
     }
 
     // Adaptive Tier-1 staging:
-    //  - Small active sets (<= 8 MiB decode, <= 64 MiB prefill): deduplicated compact BF16 pool in 1,008 GB/s GDDR6X
-    //    (avoids one-time 1 GiB cudaHostRegister stall on short prompts!).
-    //  - Long-context decode (> 8 MiB, >= ~2,048 cells) OR prefill overflow (> 64 MiB):
-    //    O(1) persistent zero-copy mapped Tier-2 RAM slab (ZERO CPU rescan, ZERO bulk PCIe copy!).
+    //  - Persistent O(1) zero-copy view over fixed-address zc_{k,v}_ids_flat_ + host ram_slab_ whenever:
+    //      * full-cache view (!kv_rows) with large n_kv (e.g. unified 1M/2M CPU KV), OR
+    //      * long-context decode (> 8 MiB) or prefill overflow (> 64 MiB).
+    //    Clamped to zc_valid_cells_[ikv] so 2M-cell unified caches NEVER memset/scan unused tail cells!
     const size_t vram_cap_elems    = (64ULL * 1024ULL * 1024ULL) / sizeof(uint16_t);
     const size_t decode_zc_elems   = (8ULL  * 1024ULL * 1024ULL) / sizeof(uint16_t);
     const size_t est_elems = (size_t)std::min<uint32_t>(cur_slots_max, (uint32_t)max_cell * 2u) * (size_t)(d_k + d_v);
-    const bool use_zerocopy = (is_decode && est_elems > decode_zc_elems) || (est_elems > vram_cap_elems);
+    const bool use_zerocopy = ((!kv_rows || n_kv_rows == 0) && max_cell > 8192)
+                           || (is_decode && est_elems > decode_zc_elems)
+                           || (est_elems > vram_cap_elems);
 
     const bool ram_saturated = (cur_slots_max > ram_cap_slots_);
     uint64_t local_ram_hits = 0;
@@ -1405,35 +1407,35 @@ bool llama_kv_engram::handle_prepare_layer_tile(
 
     if (use_zerocopy && (!kv_rows || n_kv_rows == 0)) {
         const uint64_t cur_ep = evict_epoch_.load(std::memory_order_acquire);
-        const size_t need_elems = (size_t)max_cell * GGML_KV_ENGRAM_N_ORDERS;
+        const int32_t active_max = std::min(max_cell, zc_valid_cells_[ikv]);
+        if (active_max <= 0) {
+            stage_mtx_.unlock();
+            return false;
+        }
+        const size_t need_elems = (size_t)active_max * GGML_KV_ENGRAM_N_ORDERS;
         int32_t * zk = zc_k_ids_flat_.data() + (size_t)ikv * zc_layer_stride_;
         int32_t * zv = zc_v_ids_flat_.data() + (size_t)ikv * zc_layer_stride_;
-        if (zc_epoch_[ikv] != cur_ep || zc_valid_cells_[ikv] < max_cell) {
-            // Refresh persistent zero-copy IDs once after eviction or context growth (re-hydrating cold NVMe slots)
-            const int32_t start_c = (zc_epoch_[ikv] == cur_ep) ? zc_valid_cells_[ikv] : 0;
-            if (start_c < max_cell) {
-                std::fill(zk + (size_t)start_c * GGML_KV_ENGRAM_N_ORDERS, zk + need_elems, -1);
-                std::fill(zv + (size_t)start_c * GGML_KV_ENGRAM_N_ORDERS, zv + need_elems, -1);
-                std::shared_lock<std::shared_mutex> rlk(meta_mtx_);
-                std::lock_guard<std::mutex> clk(cache_mtx_);
-                for (int32_t c = start_c; c < max_cell; ++c) {
-                    const cell_engram_meta * cm = get_cell_meta(ikv, (uint32_t)c);
-                    if (!cm) continue;
-                    int32_t * k_dst = zk + (size_t)c * GGML_KV_ENGRAM_N_ORDERS;
-                    int32_t * v_dst = zv + (size_t)c * GGML_KV_ENGRAM_N_ORDERS;
-                    for (int o = 0; o < GGML_KV_ENGRAM_N_ORDERS; ++o) {
-                        const uint32_t ks = cm->k_slot[o];
-                        if (ks != INVALID_SLOT && ks < cur_slots_max) k_dst[o] = (int32_t)fast_ram_idx(ks);
-                        const uint32_t vs = cm->v_slot[o];
-                        if (vs != INVALID_SLOT && vs < cur_slots_max) v_dst[o] = (int32_t)fast_ram_idx(vs);
-                    }
+        if (zc_epoch_[ikv] != cur_ep) {
+            // Refresh only populated cells [0..active_max) after a rare shared-slot eviction
+            std::fill(zk, zk + need_elems, -1);
+            std::fill(zv, zv + need_elems, -1);
+            std::shared_lock<std::shared_mutex> rlk(meta_mtx_);
+            std::lock_guard<std::mutex> clk(cache_mtx_);
+            for (int32_t c = 0; c < active_max; ++c) {
+                const cell_engram_meta * cm = get_cell_meta(ikv, (uint32_t)c);
+                if (!cm) continue;
+                int32_t * k_dst = zk + (size_t)c * GGML_KV_ENGRAM_N_ORDERS;
+                int32_t * v_dst = zv + (size_t)c * GGML_KV_ENGRAM_N_ORDERS;
+                for (int o = 0; o < GGML_KV_ENGRAM_N_ORDERS; ++o) {
+                    const uint32_t ks = cm->k_slot[o];
+                    if (ks != INVALID_SLOT && ks < cur_slots_max) k_dst[o] = fast_ram_idx(ks);
+                    const uint32_t vs = cm->v_slot[o];
+                    if (vs != INVALID_SLOT && vs < cur_slots_max) v_dst[o] = fast_ram_idx(vs);
                 }
             }
-            zc_valid_cells_[ikv] = max_cell;
-            zc_epoch_[ikv]       = evict_epoch_.load(std::memory_order_acquire);
-            __atomic_store_n(&zc_meta_[ikv].n_engram_cells, max_cell, __ATOMIC_RELEASE);
+            zc_epoch_[ikv] = evict_epoch_.load(std::memory_order_acquire);
         }
-        out_view->n_cells      = max_cell;
+        out_view->n_cells      = active_max;
         out_view->d_k          = (int32_t)slot_elems_;
         out_view->d_v          = (int32_t)slot_elems_;
         out_view->n_k_entries  = (int32_t)ram_cap_slots_;
@@ -1450,7 +1452,7 @@ bool llama_kv_engram::handle_prepare_layer_tile(
             std::lock_guard<std::mutex> stlk(stats_mtx_);
             stats_.ram_hits += local_ram_hits;
             stats_.tile_prepares++;
-            stats_.total_staged_rows += (uint64_t)max_cell;
+            stats_.total_staged_rows += (uint64_t)active_max;
         }
         return true;
     }

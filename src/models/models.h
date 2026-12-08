@@ -3138,6 +3138,7 @@ struct llama_model_clef_omni : public llama_model_qwen3vlmoe {
     std::unique_ptr<llm_graph_context> build_arch_graph(const llm_graph_params & params) const override;
 };
 
+struct qwen4exp_loop_config;
 struct qwen4exp_loop_state;
 struct qwen4exp_lora_pair;
 struct qwen4exp_layer_loras;
@@ -3225,6 +3226,31 @@ struct llama_model_qwen4exp : public llama_model_base {
                            bool   rms_match,
                            bool   per_stream);
 
+        ggml_tensor * build_safe_cosine_per_stream(
+                    ggml_tensor * a,
+                    ggml_tensor * norm_a,
+                    ggml_tensor * b,
+                    ggml_tensor * norm_b);
+
+        ggml_tensor * build_ple_bridge(
+                    ggml_tensor * anchor,
+                    ggml_tensor * h_prev,
+                    ggml_tensor * bridge,
+                    ggml_tensor * ple_delta,
+                    ggml_tensor * ple_l2,
+                    ggml_tensor * ple_rms_r,
+                            int   pass_idx,
+        const qwen4exp_loop_config & cfg);
+
+        ggml_tensor * build_loop_cd_adaptive(
+                    ggml_tensor * h_last,
+                    ggml_tensor * h_ref,
+                    ggml_tensor * d_prev,
+                    ggml_tensor * d_curr,
+                    ggml_tensor * ple_delta,
+                    ggml_tensor * ple_l2,
+        const qwen4exp_loop_config & cfg);
+
         ggml_tensor * build_layer_attn(
               llm_graph_input_attn_kv * inp_attn,
   const llama_memory_hybrid_idx_context * mctx_hyb,
@@ -3292,7 +3318,8 @@ struct llama_model_qwen4exp : public llama_model_base {
              llm_graph_input_rs * inp,
                     ggml_tensor * emb,
                     ggml_tensor * hidden,
-                            int   il);
+                            int   il,
+                  ggml_tensor **  ple_delta_out = nullptr);
 
         // returns pair of qkv, z
         std::pair<ggml_tensor *, ggml_tensor *> build_qkvz(

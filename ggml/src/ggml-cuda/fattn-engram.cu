@@ -154,6 +154,7 @@ static size_t get_vram_staging_cap_bytes() {
     static const size_t cap = []() -> size_t {
         if (const char * v = std::getenv("LLAMA_KV_ENGRAM_VRAM_MB")) {
             const long mb = std::atol(v);
+            if (mb <= 0) return 0ULL;
             if (mb >= 4) return (size_t)mb * 1024ULL * 1024ULL;
         }
         return 64ULL * 1024ULL * 1024ULL; // 64 MiB shared Tier-1 VRAM ceiling across all layers

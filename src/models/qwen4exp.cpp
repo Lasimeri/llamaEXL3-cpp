@@ -767,6 +767,193 @@ ggml_tensor * llama_model_qwen4exp::graph::build_loop_cd(
     return ggml_reshape_3d(ctx0, out_f, n_embd, hc, nt);
 }
 
+ggml_tensor * llama_model_qwen4exp::graph::build_safe_cosine_per_stream(
+        ggml_tensor * a,
+        ggml_tensor * norm_a,
+        ggml_tensor * b,
+        ggml_tensor * norm_b) {
+    const float eps_l2_sq = 1e-12f; // sqrt(1e-12) = 1e-6 floor -> zero-norm maps strictly to 0.0f
+    if (norm_a == nullptr) {
+        norm_a = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, a)), 1.0f, eps_l2_sq));
+    }
+    if (norm_b == nullptr) {
+        norm_b = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, b)), 1.0f, eps_l2_sq));
+    }
+    ggml_tensor * dot   = ggml_sum_rows(ctx0, ggml_mul(ctx0, a, b));
+    ggml_tensor * denom = ggml_mul(ctx0, norm_a, norm_b);
+    ggml_tensor * raw   = ggml_div(ctx0, dot, denom);
+    // Branchless IEEE-754 [-1, 1] clamp + CUDA NaN/Inf neutralizer (clamp(NaN,0,1) - clamp(-NaN,0,1) == 0.0f)
+    ggml_tensor * pos   = ggml_clamp(ctx0, raw, 0.0f, 1.0f);
+    ggml_tensor * neg   = ggml_clamp(ctx0, ggml_scale(ctx0, raw, -1.0f), 0.0f, 1.0f);
+    return ggml_sub(ctx0, pos, neg);
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_ple_bridge(
+        ggml_tensor *                anchor,
+        ggml_tensor *                h_prev,
+        ggml_tensor *                bridge,
+        ggml_tensor *                ple_delta,
+        ggml_tensor *                ple_l2,
+        ggml_tensor *                ple_rms_r,
+        int                          pass_idx,
+        const qwen4exp_loop_config & cfg) {
+    if (ple_delta == nullptr || !cfg.ple_bridge_active()) {
+        return bridge;
+    }
+    const float decay_pow = std::pow(cfg.loop_ple_decay, (float) std::max(0, pass_idx - 1));
+    const float beta_p    = cfg.loop_ple_beta  * decay_pow;
+    const float alpha_p   = cfg.loop_ple_alpha * decay_pow;
+    if (beta_p == 0.0f && alpha_p == 0.0f) {
+        return bridge;
+    }
+
+    const float eps_l2    = 1e-6f;
+    const float eps_l2_sq = 1e-12f;
+    const float n_eps     = 1e-6f * (float) n_embd;
+
+    // Compute sum(bridge^2) ONCE per pass and reuse for both L2 drift bound and scale-folded per-stream RMS match.
+    ggml_tensor * bridge_ss    = ggml_sum_rows(ctx0, ggml_sqr(ctx0, bridge));
+    ggml_tensor * bridge_l2    = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, bridge_ss, 1.0f, eps_l2_sq));
+    ggml_tensor * bridge_rms_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, bridge_ss, 1.0f, n_eps));
+
+    ggml_tensor * out = bridge;
+
+    // 1. Adaptive PLE gate modulation:
+    //    candidate = A + (1 + beta_p * q) * (B - A) == B + (beta_p * q) * (B - A)
+    //    Scalar-folding candidate - B == s * (B - A) eliminates 3 full [n_embd, hc, nt] ops and avoids cancellation.
+    if (beta_p != 0.0f) {
+        ggml_tensor * disp    = ggml_sub(ctx0, h_prev, anchor);
+        ggml_tensor * q       = build_safe_cosine_per_stream(ple_delta, ple_l2, disp, nullptr);
+        ggml_tensor * s       = ggml_scale(ctx0, q, beta_p); // [1, hc, nt]
+        ggml_tensor * b_delta = ggml_sub(ctx0, bridge, anchor);
+
+        if (cfg.loop_ple_max_drift > 0.0f) {
+            ggml_tensor * bd_l2    = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, b_delta)), 1.0f, eps_l2_sq));
+            ggml_tensor * raw_norm = ggml_mul(ctx0, ggml_abs(ctx0, s), bd_l2);
+            ggml_tensor * max_norm = ggml_scale(ctx0, ggml_scale_bias(ctx0, bridge_l2, 1.0f, eps_l2), cfg.loop_ple_max_drift);
+            ggml_tensor * b_scale  = ggml_clamp(ctx0, ggml_div(ctx0, max_norm, ggml_scale_bias(ctx0, raw_norm, 1.0f, eps_l2)), 0.0f, 1.0f);
+            s = ggml_mul(ctx0, s, b_scale);
+        }
+
+        out = ggml_add(ctx0, bridge, ggml_mul(ctx0, b_delta, s));
+        ggml_tensor * out_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, out)), 1.0f, n_eps));
+        out = ggml_mul(ctx0, out, ggml_div(ctx0, bridge_rms_r, out_r));
+    }
+
+    // 2. Optional direct scale-aligned, norm-bounded PLE residual (alpha_t = 0 by default -> 0 graph nodes).
+    if (alpha_p != 0.0f && ple_rms_r != nullptr) {
+        ggml_tensor * scale_e = ggml_scale(ctx0, ggml_div(ctx0, bridge_rms_r, ple_rms_r), alpha_p);
+        if (cfg.loop_ple_max_drift > 0.0f && ple_l2 != nullptr) {
+            ggml_tensor * raw_e_norm = ggml_mul(ctx0, ggml_abs(ctx0, scale_e), ple_l2);
+            ggml_tensor * max_e_norm = ggml_scale(ctx0, ggml_scale_bias(ctx0, bridge_l2, 1.0f, eps_l2), cfg.loop_ple_max_drift);
+            ggml_tensor * e_bound    = ggml_clamp(ctx0, ggml_div(ctx0, max_e_norm, ggml_scale_bias(ctx0, raw_e_norm, 1.0f, eps_l2)), 0.0f, 1.0f);
+            scale_e = ggml_mul(ctx0, scale_e, e_bound);
+        }
+        out = ggml_add(ctx0, out, ggml_mul(ctx0, ple_delta, scale_e));
+        ggml_tensor * out_r2 = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, out)), 1.0f, n_eps));
+        out = ggml_mul(ctx0, out, ggml_div(ctx0, bridge_rms_r, out_r2));
+    }
+
+    cb(out, "loop_ple_bridge", pass_idx);
+    return out;
+}
+
+ggml_tensor * llama_model_qwen4exp::graph::build_loop_cd_adaptive(
+        ggml_tensor *                h_last,
+        ggml_tensor *                h_ref,
+        ggml_tensor *                d_prev,
+        ggml_tensor *                d_curr,
+        ggml_tensor *                ple_delta,
+        ggml_tensor *                ple_l2,
+        const qwen4exp_loop_config & cfg) {
+    if (cfg.loop_cd_omega == 0.0f) {
+        return h_last;
+    }
+
+    const float eps       = 1e-6f;
+    const float eps_l2_sq = 1e-12f;
+
+    ggml_tensor * contrast    = ggml_sub(ctx0, h_last, h_ref);
+    ggml_tensor * contrast_l2 = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, contrast)), 1.0f, eps_l2_sq));
+
+    const bool has_conv = (d_prev != nullptr && d_curr != nullptr);
+    const bool has_ple  = (ple_delta != nullptr && cfg.loop_cd_ple_lambda > 0.0f);
+
+    // Compute per-stream adaptive guidance omega_eff = omega_max * C * [(1 - lam) + lam * P],
+    // algebraically fused as omega_max * [(1 - lam/2) + (lam/2) * cos(E, contrast)] in a single scale_bias op.
+    ggml_tensor * omega_eff = nullptr;
+    if (has_conv && has_ple) {
+        ggml_tensor * cos_d = build_safe_cosine_per_stream(d_prev, nullptr, d_curr, nullptr);
+        ggml_tensor * conv  = ggml_scale_bias(ctx0, cos_d, 0.5f, 0.5f);
+        ggml_tensor * cos_p = build_safe_cosine_per_stream(ple_delta, ple_l2, contrast, contrast_l2);
+        const float   lam   = cfg.loop_cd_ple_lambda;
+        ggml_tensor * ple_w = ggml_scale_bias(ctx0, cos_p,
+                0.5f * cfg.loop_cd_omega * lam,
+                cfg.loop_cd_omega * (1.0f - 0.5f * lam));
+        omega_eff = ggml_mul(ctx0, conv, ple_w);
+    } else if (has_conv) {
+        ggml_tensor * cos_d = build_safe_cosine_per_stream(d_prev, nullptr, d_curr, nullptr);
+        omega_eff = ggml_scale_bias(ctx0, cos_d, 0.5f * cfg.loop_cd_omega, 0.5f * cfg.loop_cd_omega);
+    } else if (has_ple) {
+        ggml_tensor * cos_p = build_safe_cosine_per_stream(ple_delta, ple_l2, contrast, contrast_l2);
+        const float   lam   = cfg.loop_cd_ple_lambda;
+        omega_eff = ggml_scale_bias(ctx0, cos_p,
+                0.5f * cfg.loop_cd_omega * lam,
+                cfg.loop_cd_omega * (1.0f - 0.5f * lam));
+    }
+
+    const bool per_stream = (cfg.loop_cd_rms_mode != "global");
+    ggml_tensor * h_ss = nullptr;
+    if (cfg.loop_cd_max_drift > 0.0f || (cfg.loop_cd_rms_match && per_stream)) {
+        h_ss = ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_last));
+    }
+
+    if (cfg.loop_cd_max_drift > 0.0f) {
+        ggml_tensor * h_l2     = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, h_ss, 1.0f, eps_l2_sq));
+        ggml_tensor * max_norm = ggml_scale(ctx0, ggml_scale_bias(ctx0, h_l2, 1.0f, eps), cfg.loop_cd_max_drift);
+        if (omega_eff != nullptr) {
+            ggml_tensor * raw_norm = ggml_mul(ctx0, ggml_abs(ctx0, omega_eff), contrast_l2);
+            ggml_tensor * b_scale  = ggml_clamp(ctx0, ggml_div(ctx0, max_norm, ggml_scale_bias(ctx0, raw_norm, 1.0f, eps)), 0.0f, 1.0f);
+            omega_eff = ggml_mul(ctx0, omega_eff, b_scale);
+        } else {
+            ggml_tensor * raw_norm = ggml_scale(ctx0, contrast_l2, std::fabs(cfg.loop_cd_omega));
+            ggml_tensor * b_scale  = ggml_clamp(ctx0, ggml_div(ctx0, max_norm, ggml_scale_bias(ctx0, raw_norm, 1.0f, eps)), 0.0f, 1.0f);
+            omega_eff = ggml_scale(ctx0, b_scale, cfg.loop_cd_omega);
+        }
+    }
+
+    ggml_tensor * h_cd = (omega_eff != nullptr)
+        ? ggml_add(ctx0, h_last, ggml_mul(ctx0, contrast, omega_eff))
+        : ggml_add(ctx0, h_last, ggml_scale(ctx0, contrast, cfg.loop_cd_omega));
+
+    if (!cfg.loop_cd_rms_match) {
+        cb(h_cd, "loop_cd_adaptive", -1);
+        return h_cd;
+    }
+
+    if (per_stream) {
+        const float n_eps   = eps * (float) n_embd;
+        ggml_tensor * ref_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, h_ss, 1.0f, n_eps));
+        ggml_tensor * src_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_cd)), 1.0f, n_eps));
+        ggml_tensor * out   = ggml_mul(ctx0, h_cd, ggml_div(ctx0, ref_r, src_r));
+        cb(out, "loop_cd_adaptive", -1);
+        return out;
+    }
+
+    const int64_t hc     = h_last->ne[1];
+    const int64_t nt     = h_last->ne[2];
+    const int64_t hc_dim = n_embd * hc;
+    const float   n_eps  = eps * (float) hc_dim;
+    ggml_tensor * m_flat = ggml_reshape_2d(ctx0, h_last, hc_dim, nt);
+    ggml_tensor * h_flat = ggml_reshape_2d(ctx0, h_cd,   hc_dim, nt);
+    ggml_tensor * ref_r  = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, m_flat)), 1.0f, n_eps));
+    ggml_tensor * src_r  = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ggml_sum_rows(ctx0, ggml_sqr(ctx0, h_flat)), 1.0f, n_eps));
+    ggml_tensor * out_f  = ggml_mul(ctx0, h_flat, ggml_div(ctx0, ref_r, src_r));
+    ggml_tensor * out    = ggml_reshape_3d(ctx0, out_f, n_embd, hc, nt);
+    cb(out, "loop_cd_adaptive", -1);
+    return out;
+}
+
 llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     llm_build_delta_net_base(params) {
     const int64_t hc = hparams.dsv4_hc_mult;
@@ -814,6 +1001,12 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
     // make sure hc_init is in the same graph split as the first layer (-sm tensor)
     ggml_build_forward_expand(gf, res_hc);
 
+    const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
+    ggml_tensor * ple_delta = nullptr;
+    const bool capture_ple_delta = (qm.loop != nullptr) &&
+        (qm.loop->cfg.ple_bridge_active() ||
+         (qm.loop->cfg.loop_cd_adaptive && qm.loop->cfg.loop_cd_ple_lambda > 0.0f));
+
     auto run_layer = [&](int il, const qwen4exp_layer_loras * loras, bool is_final_layer) {
         if ((size_t) il < cparams.embeddings_layer_inp.size() && cparams.embeddings_layer_inp[il]) {
             res->t_layer_inp[il] = hc_stream_mean(ctx0, res_hc);
@@ -822,7 +1015,11 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         if (hparams.is_ple(il)) {
-            res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il);
+            ggml_tensor * layer_ple_delta = nullptr;
+            res_hc = build_ple(inp->get_recr(), ple_emb, res_hc, il, capture_ple_delta ? &layer_ple_delta : nullptr);
+            if (layer_ple_delta != nullptr) {
+                ple_delta = (ple_delta == nullptr) ? layer_ple_delta : ggml_add(ctx0, ple_delta, layer_ple_delta);
+            }
         }
 
         hc_mix attn_mix = build_hc_mix(res_hc,
@@ -872,7 +1069,6 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         cb(res_hc, "l_last", il);
     };
 
-    const auto & qm = static_cast<const llama_model_qwen4exp &>(model);
     ggml_tensor * loop_cd_logits_ref = nullptr;
     if (!qm.loop) {
         for (int il = 0; il < n_layer; ++il) {
@@ -892,6 +1088,20 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             run_layer(il, nullptr, false);
         }
         ggml_tensor * anchor = res_hc;
+
+        // Precompute read-only per-stream norms of captured L1 PLE residual E once for all passes + LoopCD.
+        ggml_tensor * ple_l2    = nullptr;
+        ggml_tensor * ple_rms_r = nullptr;
+        const bool need_ple_norms = (ple_delta != nullptr) &&
+            (cfg.ple_bridge_active() ||
+             (T >= 2 && cfg.loop_cd_omega != 0.0f && cfg.loop_cd_mode != "logits" && cfg.loop_cd_adaptive && cfg.loop_cd_ple_lambda > 0.0f));
+        if (need_ple_norms) {
+            ggml_tensor * ple_ss = ggml_sum_rows(ctx0, ggml_sqr(ctx0, ple_delta));
+            ple_l2 = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ple_ss, 1.0f, 1e-12f));
+            if (cfg.ple_bridge_active() && cfg.loop_ple_alpha != 0.0f) {
+                ple_rms_r = ggml_sqrt(ctx0, ggml_scale_bias(ctx0, ple_ss, 1.0f, 1e-6f * (float) n_embd));
+            }
+        }
 
         // 2. Core pass 0 [core_start .. core_end): frozen base weights, cache slots [cs .. ce)
         std::vector<std::vector<ggml_tensor *>> prev_layer_taps(n_core);
@@ -915,6 +1125,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             m_penult = m_prev;
             if (cfg.mode == "depth_attnres") {
                 res_hc = build_depth_attnres_block(anchor, prev_exit_states, ls.da_entries[ps], true);
+                if (cfg.ple_bridge_active() && ple_delta != nullptr) {
+                    res_hc = build_ple_bridge(anchor, m_prev, res_hc, ple_delta, ple_l2, ple_rms_r, p, cfg);
+                }
                 for (int i = 0; i < n_core; ++i) {
                     const int cache_il = np + ps * n_core + i;
                     run_layer(cache_il, nullptr, false);
@@ -936,6 +1149,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                 ggml_tensor * d_carry = ggml_mul(ctx0, ggml_sub(ctx0, aligned, anchor), ls.halofx_carry);
                 ggml_tensor * d_entry = build_halofx_stream_mixer(m_prev, a_rms, ls.halofx_entry);
                 res_hc = ggml_add(ctx0, anchor, ggml_add(ctx0, d_carry, d_entry));
+                if (cfg.ple_bridge_active() && ple_delta != nullptr) {
+                    res_hc = build_ple_bridge(anchor, m_prev, res_hc, ple_delta, ple_l2, ple_rms_r, p, cfg);
+                }
                 for (int i = 0; i < n_core; ++i) {
                     const int cache_il = np + ps * n_core + i;
                     run_layer(cache_il, nullptr, false);
@@ -955,6 +1171,9 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
                     res_hc = anchor;
                 } else {
                     res_hc = m_prev;
+                }
+                if (cfg.ple_bridge_active() && ple_delta != nullptr) {
+                    res_hc = build_ple_bridge(anchor, m_prev, res_hc, ple_delta, ple_l2, ple_rms_r, p, cfg);
                 }
                 for (int i = 0; i < n_core; ++i) {
                     const int cache_il = np + ps * n_core + i;
@@ -976,6 +1195,15 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
             ggml_tensor * cd_ref = (cfg.loop_cd_ref == "first") ? s_0 : m_penult;
             if (cfg.loop_cd_mode == "logits") {
                 loop_cd_logits_ref = cd_ref;
+            } else if (cfg.loop_cd_adaptive) {
+                ggml_tensor * d_prev = nullptr;
+                ggml_tensor * d_curr = nullptr;
+                if (prev_exit_states.size() >= 3) {
+                    const size_t n_st = prev_exit_states.size();
+                    d_prev = ggml_sub(ctx0, prev_exit_states[n_st - 2], prev_exit_states[n_st - 3]);
+                    d_curr = ggml_sub(ctx0, prev_exit_states[n_st - 1], prev_exit_states[n_st - 2]);
+                }
+                res_hc = build_loop_cd_adaptive(m_prev, cd_ref, d_prev, d_curr, ple_delta, ple_l2, cfg);
             } else {
                 const bool per_stream = (cfg.loop_cd_rms_mode != "global");
                 res_hc = build_loop_cd(m_prev, cd_ref, cfg.loop_cd_omega, cfg.loop_cd_rms_match, per_stream);
@@ -1935,7 +2163,8 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
         llm_graph_input_rs * inp,
         ggml_tensor *        emb,
         ggml_tensor *        hidden,
-        int                  il) {
+        int                  il,
+        ggml_tensor **       ple_delta_out) {
     const int64_t hc      = hparams.dsv4_hc_mult;
     const int64_t hc_dim  = hc * n_embd;
 
@@ -2002,5 +2231,9 @@ ggml_tensor * llama_model_qwen4exp::graph::build_ple(
     conv_out = ggml_reshape_3d(ctx0, conv_out, n_embd, hc, n_tokens);
     cb(conv_out, "ple_conv_out", il);
 
-    return ggml_add(ctx0, hidden, ggml_add(ctx0, gated, conv_out));
+    ggml_tensor * ple_delta = ggml_add(ctx0, gated, conv_out);
+    if (ple_delta_out != nullptr) {
+        *ple_delta_out = ple_delta;
+    }
+    return ggml_add(ctx0, hidden, ple_delta);
 }

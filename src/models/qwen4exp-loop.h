@@ -45,9 +45,26 @@ struct qwen4exp_loop_config {
     std::string loop_cd_ref     = "prev";            // prev | first
     std::string loop_cd_rms_mode = "per_stream";     // per_stream | global
 
+    // Adaptive PLE-conditioned recurrent bridge (training-free)
+    bool        loop_ple           = false;           // LLAMA_LOOP_PLE (0/1)
+    std::string loop_ple_mode      = "adaptive_gate"; // LLAMA_LOOP_PLE_MODE: adaptive_gate | off
+    float       loop_ple_beta      = 0.10f;           // LLAMA_LOOP_PLE_BETA (beta_0 at p=1 / T=2)
+    float       loop_ple_decay     = 0.75f;           // LLAMA_LOOP_PLE_DECAY (d in beta_p = beta_0 * d^(p-1))
+    float       loop_ple_alpha     = 0.0f;            // LLAMA_LOOP_PLE_ALPHA (optional direct PLE residual; 0 = gate-only)
+    float       loop_ple_max_drift = 0.10f;           // LLAMA_LOOP_PLE_MAX_DRIFT (relative L2 perturbation cap eta)
+
+    // Adaptive PLE-conditioned LoopCD-Hidden
+    bool        loop_cd_adaptive   = false;           // LLAMA_LOOP_CD_ADAPTIVE (0/1)
+    float       loop_cd_ple_lambda = 0.25f;           // LLAMA_LOOP_CD_PLE_LAMBDA (PLE weight in [0, 1])
+    float       loop_cd_max_drift  = 0.15f;           // LLAMA_LOOP_CD_MAX_DRIFT (relative L2 cap on contrastive update)
+
     int n_core() const { return core_end - core_start; }
     int effective_coda_start() const { return coda_start >= 0 ? coda_start : core_end; }
     bool active() const { return !ckpt_path.empty() && (num_passes > 1 || coda_on_t1); }
+    bool ple_bridge_active() const {
+        return loop_ple && loop_ple_mode != "off" && loop_ple_mode != "none" &&
+               (loop_ple_beta != 0.0f || loop_ple_alpha != 0.0f);
+    }
 };
 
 struct qwen4exp_lora_pair {
@@ -336,6 +353,19 @@ struct qwen4exp_loop_state {
             if (json_find_key(js, "loop_cd_mode", p) && js[p] == '"')     cfg.loop_cd_mode     = parse_json_str(js, p);
             if (json_find_key(js, "loop_cd_ref", p) && js[p] == '"')      cfg.loop_cd_ref      = parse_json_str(js, p);
             if (json_find_key(js, "loop_cd_rms_mode", p) && js[p] == '"') cfg.loop_cd_rms_mode = parse_json_str(js, p);
+            if (json_find_key(js, "loop_ple_mode", p) && js[p] == '"')    cfg.loop_ple_mode    = parse_json_str(js, p);
+            if (json_find_key(js, "loop_ple_beta", p))      cfg.loop_ple_beta      = (float) parse_json_num(js, p);
+            if (json_find_key(js, "loop_ple_decay", p))     cfg.loop_ple_decay     = (float) parse_json_num(js, p);
+            if (json_find_key(js, "loop_ple_alpha", p))     cfg.loop_ple_alpha     = (float) parse_json_num(js, p);
+            if (json_find_key(js, "loop_ple_max_drift", p)) cfg.loop_ple_max_drift = (float) parse_json_num(js, p);
+            if (json_find_key(js, "loop_cd_ple_lambda", p)) cfg.loop_cd_ple_lambda = (float) parse_json_num(js, p);
+            if (json_find_key(js, "loop_cd_max_drift", p))  cfg.loop_cd_max_drift  = (float) parse_json_num(js, p);
+            if (json_find_key(js, "loop_ple", p)) {
+                cfg.loop_ple = (js.compare(p, 4, "true") == 0);
+            }
+            if (json_find_key(js, "loop_cd_adaptive", p)) {
+                cfg.loop_cd_adaptive = (js.compare(p, 4, "true") == 0);
+            }
             if (json_find_key(js, "coda_lora_rank", p) && (int) parse_json_num(js, p) == 0) {
                 cfg.coda_lora_layers = 0;
             }
@@ -439,6 +469,51 @@ struct qwen4exp_loop_state {
         if (const char * env_rmode = std::getenv("LLAMA_LOOP_CD_RMS_MODE")) {
             if (env_rmode[0] != '\0') {
                 cfg.loop_cd_rms_mode = env_rmode;
+            }
+        }
+        if (const char * env_ple = std::getenv("LLAMA_LOOP_PLE")) {
+            if (env_ple[0] != '\0') {
+                cfg.loop_ple = (std::atoi(env_ple) != 0);
+            }
+        }
+        if (const char * env_pm = std::getenv("LLAMA_LOOP_PLE_MODE")) {
+            if (env_pm[0] != '\0') {
+                cfg.loop_ple_mode = env_pm;
+            }
+        }
+        if (const char * env_pb = std::getenv("LLAMA_LOOP_PLE_BETA")) {
+            if (env_pb[0] != '\0') {
+                cfg.loop_ple_beta = std::strtof(env_pb, nullptr);
+            }
+        }
+        if (const char * env_pd = std::getenv("LLAMA_LOOP_PLE_DECAY")) {
+            if (env_pd[0] != '\0') {
+                cfg.loop_ple_decay = std::max(0.0f, std::strtof(env_pd, nullptr));
+            }
+        }
+        if (const char * env_pa = std::getenv("LLAMA_LOOP_PLE_ALPHA")) {
+            if (env_pa[0] != '\0') {
+                cfg.loop_ple_alpha = std::strtof(env_pa, nullptr);
+            }
+        }
+        if (const char * env_pmd = std::getenv("LLAMA_LOOP_PLE_MAX_DRIFT")) {
+            if (env_pmd[0] != '\0') {
+                cfg.loop_ple_max_drift = std::max(0.0f, std::strtof(env_pmd, nullptr));
+            }
+        }
+        if (const char * env_cda = std::getenv("LLAMA_LOOP_CD_ADAPTIVE")) {
+            if (env_cda[0] != '\0') {
+                cfg.loop_cd_adaptive = (std::atoi(env_cda) != 0);
+            }
+        }
+        if (const char * env_cdl = std::getenv("LLAMA_LOOP_CD_PLE_LAMBDA")) {
+            if (env_cdl[0] != '\0') {
+                cfg.loop_cd_ple_lambda = std::clamp(std::strtof(env_cdl, nullptr), 0.0f, 1.0f);
+            }
+        }
+        if (const char * env_cdmd = std::getenv("LLAMA_LOOP_CD_MAX_DRIFT")) {
+            if (env_cdmd[0] != '\0') {
+                cfg.loop_cd_max_drift = std::max(0.0f, std::strtof(env_cdmd, nullptr));
             }
         }
         if (const char * env_cs = std::getenv("LLAMA_LOOP_CODA_START")) {
@@ -1060,12 +1135,15 @@ struct qwen4exp_loop_state {
         }
 
         std::fprintf(stderr,
-                "qwen4exp-loop: loaded '%s' (mode=%s, T=%d, core=[%d..%d), coda=[%d..%d), mixers=%d, vhead_tile=%d, delta_rms=%d, s_hat=%s, cd_mode=%s, cd_ref=%s, cd_rms=%s(%d), alpha=%.1f, omega=%.3f, halofx_gate=%.4f, %zu tensors, %.2f MiB across %zu buffer(s))\n",
+                "qwen4exp-loop: loaded '%s' (mode=%s, T=%d, core=[%d..%d), coda=[%d..%d), mixers=%d, vhead_tile=%d, delta_rms=%d, s_hat=%s, cd_mode=%s, cd_ref=%s, cd_rms=%s(%d), cd_adapt=%d(lam=%.2f,drift=%.2f), ple=%d(%s,beta=%.3f,decay=%.2f,alpha=%.3f,drift=%.2f), alpha=%.1f, omega=%.3f, halofx_gate=%.4f, %zu tensors, %.2f MiB across %zu buffer(s))\n",
                 cfg.ckpt_path.c_str(), cfg.mode.c_str(), cfg.num_passes,
                 cfg.core_start, cfg.core_end, coda_start, coda_start + cfg.coda_lora_layers,
                 n_mixers_loaded, cfg.vhead_tile ? 1 : 0, cfg.delta_rms_match ? 1 : 0,
                 cfg.s_hat_mode.c_str(), cfg.loop_cd_mode.c_str(), cfg.loop_cd_ref.c_str(),
                 cfg.loop_cd_rms_mode.c_str(), cfg.loop_cd_rms_match ? 1 : 0,
+                cfg.loop_cd_adaptive ? 1 : 0, cfg.loop_cd_ple_lambda, cfg.loop_cd_max_drift,
+                cfg.ple_bridge_active() ? 1 : 0, cfg.loop_ple_mode.c_str(),
+                cfg.loop_ple_beta, cfg.loop_ple_decay, cfg.loop_ple_alpha, cfg.loop_ple_max_drift,
                 cfg.lora_alpha, cfg.loop_cd_omega, halofx_exit_gate, total_tensors,
                 (double) total_bytes / (1024.0 * 1024.0), by_buft.size());
     }
